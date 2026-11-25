@@ -4,36 +4,55 @@ RedactShot is a Windows region-screenshot tool that finds credentials and person
 
 I built it to document work in the AWS root console without leaking access keys, account IDs or the root email in screenshots.
 
-## Install and run (PowerShell)
+**Scope:** v1 is focused on AWS: credentials, account identifiers and the personal data the AWS console shows (emails, phone numbers, public IPs). The goal is all personal data; see the [roadmap](#roadmap).
 
-It gets its own virtual environment, so another tool's Python updating cannot break it.
+## Demo
+
+A fake "My security credentials" page, rendered in Edge and filled with AWS's published example values. Press Ctrl+Shift+S, drag over the page, and this is what comes out.
+
+**Before:** what a normal screenshot would leak.
+
+![Before: account ID, root email, canonical user ID, MFA ARN, access key, secret key, session token and public IP all readable](docs/before.png)
+
+**Review window:** about a second later every sensitive value is boxed. Hover a box to see why it was caught, click to turn one off, drag to add one, then Copy or Save.
+
+![The review window with 11 redactions and the Fill, Clear all, Save as, Save and Copy controls](docs/review-window.png)
+
+**After, Black fill:**
+
+![After with black boxes](docs/after-black.png)
+
+**After, Match background:** each box takes the colour around it, so the page looks clean but still holds nothing of the original text.
+
+![After with boxes that blend into the page](docs/after-match.png)
+
+What it caught here, and why: account ID (12-digit pattern), root email (email pattern), account name (from the terms list), canonical user ID, secret key and session token (high-entropy tokens and their field labels), MFA ARN (ARN pattern), access key ID (AKIA prefix) and the public IP (public address only, so the private VPC range would stay readable). Headings, buttons, dates, the region, the instance ID and the policy name stay readable.
+
+## Install (one command)
+
+From the RedactShot folder in PowerShell. No admin rights needed:
 
 ```powershell
-cd $HOME\Documents\RedactShot
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\pythonw.exe redactshot.py          # runs in the background, no console window
+powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-`.\.venv\Scripts\pythonw.exe redactshot.py --keep-os-shortcuts` takes only Ctrl+Shift+S and leaves Win+Shift+S and PrintScreen to Windows.
+This replaces the screenshot tool for your user account. It:
 
-Start it automatically at login with a Startup shortcut:
+1. creates its own `.venv` (so another tool's Python updating cannot break it) and installs `requirements.txt`
+2. adds a Startup shortcut, so RedactShot starts at every login
+3. starts it now: Ctrl+Shift+S, Win+Shift+S and PrintScreen open RedactShot instead of Edge's web capture or Snipping Tool
 
-```powershell
-$startup = [Environment]::GetFolderPath("Startup")
-$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut("$startup\RedactShot.lnk")
-$shortcut.TargetPath = "$HOME\Documents\RedactShot\.venv\Scripts\pythonw.exe"
-$shortcut.Arguments = "`"$HOME\Documents\RedactShot\redactshot.py`""
-$shortcut.WorkingDirectory = "$HOME\Documents\RedactShot"
-$shortcut.Save()
-```
+Run it again after pulling changes; it restarts RedactShot with the new code. Options:
 
-Remove it with `Remove-Item "$([Environment]::GetFolderPath('Startup'))\RedactShot.lnk"`.
+| Command | Effect |
+| --- | --- |
+| `.\install.ps1 -KeepOsShortcuts` | Take only Ctrl+Shift+S; leave Win+Shift+S and PrintScreen to Windows |
+| `.\install.ps1 -Uninstall` | Stop it and remove it from Startup; Windows' own shortcuts come back |
 
-Stop it:
+Then list the identifiers no pattern can recognise (your account ID, root email and account name):
 
 ```powershell
-Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" | Where-Object CommandLine -like '*redactshot*' | Invoke-CimMethod -MethodName Terminate
+notepad "$env:APPDATA\RedactShot\terms.txt"
 ```
 
 Run the tests (they use the real Windows OCR and briefly use the clipboard, then restore its text):
@@ -48,15 +67,19 @@ Run the tests (they use the real Windows OCR and briefly use the clipboard, then
 | --- | --- |
 | Ctrl+Shift+S, Win+Shift+S, PrintScreen | Freeze the screen and show the capture overlay |
 | Drag | Select the region. Esc, right-click or a plain click cancels |
-| Click a black box | Turn it off (dashed outline, content visible) or back on |
+| Click a box | Turn that redaction off (dashed red outline) or back on |
 | Drag on the image | Add your own box |
-| Hover a box | Status bar shows why it was redacted |
-| Enter or Ctrl+C | Copy to clipboard |
-| Ctrl+S | Save to the last folder (default `~\Pictures\RedactShot`) |
+| Hover a box | The status bar says why it was redacted |
+| Fill | Box colour: Black, Match background (each box takes the colour around it, so it blends into the page), Pick from image (eyedropper), or a custom colour. Remembered for next time |
+| Clear all / Restore all | Turn every redaction off, or all back on |
+| Copy, Enter or Ctrl+C | Copy to the clipboard |
+| Save or Ctrl+S | Save to the last folder (default `~\Pictures\RedactShot`) |
 | Save as... | Choose folder and name; the folder is remembered |
-| Esc | Cancel |
+| Esc | Close without exporting (or leave the eyedropper) |
 
-Put identifiers that no pattern can recognise, such as your account ID, root email and account name, in `%APPDATA%\RedactShot\terms.txt` (one per line, `#` for comments). The file is created with instructions on first run.
+The thin blue outline around each box is only in the preview, so blended boxes stay visible while you review; it is not exported.
+
+The terms list in `%APPDATA%\RedactShot\terms.txt` takes one identifier per line, `#` for comments. It is created with instructions on first run.
 
 ## How it works
 
@@ -90,6 +113,7 @@ Put identifiers that no pattern can recognise, such as your account ID, root ema
 
 - **On-device OCR.** Sending an unredacted root-console screenshot to a cloud OCR API would itself be the leak. Windows ships an offline OCR engine, so nothing leaves the machine.
 - **Solid boxes, never blur or pixelation.** Pixelated text can be reconstructed (the Depix tool does it for mosaicked passwords). A solid fill carries no information.
+- **"Match background" instead of blur.** For screenshots that should look clean, each box is filled with the median colour of a thin ring just outside it. It blends in like a blur would, but it is still one flat colour, and it is sampled only from pixels outside the box, so it says nothing about what was underneath.
 - **The original never touches disk.** The full-screen grab and the crop exist only in memory, are never written to temp files or the clipboard, and are dropped when the review closes. Only the redacted copy is exported.
 - **The scan must finish before export.** Copy and Save are disabled while "Scanning..." is shown, so a quick Enter cannot export an unredacted image.
 - **Terms file outside the repo.** Your real account ID and email have to be written somewhere. `%APPDATA%\RedactShot\terms.txt` cannot be committed by accident, and it warns against putting secret keys in it.
@@ -111,6 +135,17 @@ Put identifiers that no pattern can recognise, such as your account ID, root ema
 - **Split ARNs are covered to the end of their cell.** ARNs never contain spaces, so words after one in the same cell are an ARN that OCR broke apart. They get their own box, so they can be turned off separately.
 - **Global hotkey plus low-level hook.** A registered hotkey is delivered before any app sees the keys, so it beats Edge's own Ctrl+Shift+S web capture. Registering it also serves as the single-instance check. The hook is reinstalled after every capture because Windows silently removes a low-level hook that once responds too slowly.
 - **Per-monitor DPI awareness.** It is set before Tk starts, so screen, window and image coordinates are all physical pixels and the selection matches the crop.
+
+## Roadmap
+
+v1 is AWS-focused on purpose: one well-tested domain first. Later versions widen detection to all personal data, still on-device:
+
+- **Other credentials:** GCP and Azure keys, GitHub, Slack and Stripe tokens, private keys, JWTs and passwords shown in plain text.
+- **Financial data:** card numbers checked with the Luhn algorithm, IBANs and bank account numbers.
+- **Government IDs:** passport numbers and national IDs, including Philippine formats (TIN, SSS, PhilHealth, UMID).
+- **Names, addresses and dates of birth:** these have no fixed pattern, so they need an on-device NER model (for example Microsoft Presidio's analyzer) rather than regex.
+- **Visual PII:** faces, QR codes and barcodes, signatures.
+- **Detection profiles:** choose AWS, General PII or All, so a docs screenshot is not over-redacted.
 
 ## Limitations and what was skipped
 

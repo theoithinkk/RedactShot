@@ -25,11 +25,11 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, ttk
+from tkinter import colorchooser, filedialog
 
 import pywintypes
 import win32clipboard
-from PIL import Image, ImageDraw, ImageEnhance, ImageGrab, ImageTk
+from PIL import Image, ImageColor, ImageDraw, ImageEnhance, ImageGrab, ImageTk
 
 APP_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "RedactShot"
 TERMS_FILE = APP_DIR / "terms.txt"
@@ -411,13 +411,29 @@ def scan(img, terms=()):
 
 # --------------------------------------------------------------------------- export
 
-def render(img, rects):
-    """Burn solid black boxes into a copy. Never blur or pixelate: mosaicked text can be
-    recovered (the Depix tool does exactly that), a solid fill cannot."""
+def match_color(img, rect, ring=3):
+    """Median colour of a thin ring just outside a box, so a fill blends into the page.
+    Only pixels outside the box are read, so the colour says nothing about what was under it."""
+    x0, y0, x1, y1 = rect
+    w, h = img.size
+    strips = [(x0, max(0, y0 - ring), x1 + 1, y0), (x0, y1 + 1, x1 + 1, min(h, y1 + 1 + ring)),
+              (max(0, x0 - ring), y0, x0, y1 + 1), (x1 + 1, y0, min(w, x1 + 1 + ring), y1 + 1)]
+    pixels = [p for s in strips if s[2] > s[0] and s[3] > s[1] for p in img.crop(s).getdata()]
+    if not pixels:
+        return (0, 0, 0)
+    return tuple(sorted(p[i] for p in pixels)[len(pixels) // 2] for i in range(3))
+
+
+def render(img, rects, fill="black"):
+    """Burn solid boxes into a copy. fill is a colour, or "match" for each box's surrounding
+    background so the redaction blends in. Always one flat colour, never blur or pixelation:
+    mosaicked text can be recovered (the Depix tool does exactly that), a solid fill cannot."""
     out = img.convert("RGB")  # always a new image; the crop itself is never modified
+    # Sample every colour before drawing, so one fill never bleeds into a neighbour's sample.
+    colors = [match_color(out, rect) if fill == "match" else fill for rect in rects]
     draw = ImageDraw.Draw(out)
-    for rect in rects:
-        draw.rectangle(rect, fill="black")
+    for rect, color in zip(rects, colors):
+        draw.rectangle(rect, fill=color)
     out.info.clear()
     return out
 
@@ -713,56 +729,103 @@ class Box:
     on: bool = True
 
 
+BG, FG, DIM, HOVER = "#1c1c1e", "#e5e5e7", "#8e8e93", "#2c2c2e"
+ACCENT, ACCENT_HOVER, DANGER = "#0a84ff", "#409cff", "#ff453a"
+FONT = ("Segoe UI", 10)
+FILL_CHOICES = (("black", "Black"), ("match", "Match background"))
+
+
+def _hex(color):
+    """'black', '#123456' or (r, g, b) as a Tk '#rrggbb' string."""
+    rgb = ImageColor.getrgb(color) if isinstance(color, str) else color
+    return "#%02x%02x%02x" % tuple(rgb[:3])
+
+
+def dark_title_bar(win):
+    """Ask Windows for a dark title bar so the window frame matches the dark content."""
+    try:
+        win.update_idletasks()
+        hwnd = user32.GetAncestor(win.winfo_id(), GA_ROOT)
+        on = ctypes.c_int(1)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(on), ctypes.sizeof(on))
+    except (AttributeError, OSError):
+        pass
+
+
+class FlatButton(tk.Label):
+    """A plain text button. Tk's native buttons cannot be restyled on Windows."""
+
+    def __init__(self, parent, text, command, primary=False):
+        self.normal = (ACCENT, "white") if primary else (BG, FG)
+        self.hover_bg = ACCENT_HOVER if primary else HOVER
+        super().__init__(parent, text=text, font=FONT, padx=12, pady=5, cursor="hand2",
+                         bg=self.normal[0], fg=self.normal[1])
+        self.command, self.enabled = command, True
+        self.bind("<Enter>", lambda _e: self.enabled and self.configure(bg=self.hover_bg))
+        self.bind("<Leave>", lambda _e: self.configure(bg=self.normal[0]))
+        self.bind("<ButtonRelease-1>", lambda _e: self.enabled and self.command())
+
+    def set_enabled(self, enabled):
+        self.enabled = enabled
+        self.configure(fg=self.normal[1] if enabled else DIM, cursor="hand2" if enabled else "arrow")
+
+
 class ReviewWindow:
     """Shows the crop with its redactions exactly as they will be exported. Export stays
     disabled until the scan has finished, so nothing unredacted can leave early."""
 
-    HINT = "Click a box to turn it off or on. Drag to add a box. Enter copies."
+    HINT = "Click a box to toggle it, drag to add one"
 
     def __init__(self, root, crop, settings, on_close):
         self.crop, self.settings, self.on_close = crop, settings, on_close
-        self.boxes, self.ready, self.start, self.dragging = [], False, None, False
-        self.hint = "Scanning..."
-        self.win = tk.Toplevel(root)
-        self.win.title("RedactShot Review")
+        self.boxes, self.ready, self.start, self.dragging, self.picking = [], False, None, False, False
+        self.fill = settings.get("fill", "black")
+        self.hint, self.count_text = "Scanning...", ""
+        self.win = tk.Toplevel(root, bg=BG)
+        self.win.title("RedactShot")
         self.win.attributes("-topmost", True)
         self.win.protocol("WM_DELETE_WINDOW", self.close)
+        dark_title_bar(self.win)
 
         screen_w, screen_h = self.win.winfo_screenwidth(), self.win.winfo_screenheight()
-        self.scale = min(1.0, 0.85 * screen_w / crop.width, (0.85 * screen_h - 120) / crop.height)
+        self.scale = min(1.0, 0.85 * screen_w / crop.width, (0.85 * screen_h - 100) / crop.height)
         preview = crop
         if self.scale < 1:
             preview = crop.resize((max(1, round(crop.width * self.scale)),
                                    max(1, round(crop.height * self.scale))), Image.LANCZOS)
         self.photo = ImageTk.PhotoImage(preview)
 
-        self.banner = tk.Label(self.win, bg="#b71c1c", fg="white", font=("Segoe UI", 10, "bold"),
-                               padx=10, pady=6, text="OCR failed: nothing was auto-redacted. "
-                                                     "Draw boxes over anything sensitive.")
-        self.canvas = tk.Canvas(self.win, width=preview.width, height=preview.height,
+        self.banner = tk.Label(self.win, bg=DANGER, fg="white", font=FONT, padx=12, pady=6,
+                               text="OCR failed: nothing was auto-redacted. Draw boxes over anything sensitive.")
+        self.canvas = tk.Canvas(self.win, width=preview.width, height=preview.height, bg=BG,
                                 highlightthickness=0, cursor="tcross")
-        self.canvas.pack()
+        self.canvas.pack(padx=12, pady=(12, 0))
         self.canvas.create_image(0, 0, anchor="nw", image=self.photo)
 
-        info = ttk.Frame(self.win, padding=(10, 6, 10, 0))
-        info.pack(fill="x")
-        self.status = ttk.Label(info, text=self.hint)
-        self.status.pack(side="left")
-        self.count = ttk.Label(info)
-        self.count.pack(side="right")
-        buttons = ttk.Frame(self.win, padding=10)
-        buttons.pack(fill="x")
-        self.export_buttons = []
-        for text, command in (("Copy to clipboard", self.copy), ("Save", self.save),
-                              ("Save as...", self.save_as)):
-            button = ttk.Button(buttons, text=text, command=command, state="disabled")
-            button.pack(side="left", padx=(0, 6))
-            self.export_buttons.append(button)
-        ttk.Button(buttons, text="Cancel", command=self.close).pack(side="right")
+        bar = tk.Frame(self.win, bg=BG)
+        bar.pack(fill="x", padx=12, pady=10)
+        self.status = tk.Label(bar, text=self.hint, bg=BG, fg=DIM, font=FONT, anchor="w")
+        self.status.pack(side="left", fill="x", expand=True)
+        self.copy_button = FlatButton(bar, "Copy", self.copy, primary=True)
+        self.save_button = FlatButton(bar, "Save", self.save)
+        self.save_as_button = FlatButton(bar, "Save as...", self.save_as)
+        self.clear_button = FlatButton(bar, "Clear all", self.toggle_all)
+        self.fill_button = FlatButton(bar, "Fill", self.fill_menu)
+        for button in (self.copy_button, self.save_button, self.save_as_button, self.clear_button,
+                       self.fill_button):
+            button.pack(side="right", padx=(6, 0))
+        self.fill_button.configure(padx=12)
+        self.swatch = tk.Frame(bar, width=12, height=12, highlightthickness=1, highlightbackground=DIM,
+                               cursor="hand2")
+        self.swatch.pack(side="right", before=self.fill_button, padx=(6, 0))
+        self.swatch.bind("<ButtonRelease-1>", lambda _e: self.fill_menu())
+        self.export_buttons = (self.copy_button, self.save_button, self.save_as_button, self.clear_button)
+        for button in self.export_buttons:
+            button.set_enabled(False)
 
         for sequence, action in (("<Return>", self.copy), ("<Control-c>", self.copy),
                                  ("<Control-C>", self.copy), ("<Control-s>", self.save),
-                                 ("<Control-S>", self.save), ("<Escape>", self.close)):
+                                 ("<Control-S>", self.save), ("<Escape>", self.escape)):
             self.win.bind(sequence, lambda _e, action=action: action())
         self.canvas.bind("<ButtonPress-1>", self.press)
         self.canvas.bind("<B1-Motion>", self.drag)
@@ -782,28 +845,36 @@ class ReviewWindow:
         self.boxes += [Box(rect, reason) for rect, reason in found]
         self.ready = True
         for button in self.export_buttons:
-            button.state(["!disabled"])
+            button.set_enabled(True)
         took = sum(seconds for _, seconds in timings)
-        self.hint = self.HINT + (f"  (scan {took:.1f} s)" if timings else "")
-        self.status.configure(text=self.hint)
+        self.hint = self.HINT + (f"  -  scanned in {took:.1f} s" if timings else "")
         self.redraw()
 
     # ---- drawing and editing
+    def _box_color(self, box):
+        return _hex(match_color(self.crop, box.rect)) if self.fill == "match" else _hex(self.fill)
+
     def redraw(self):
         self.canvas.delete("box")
         s = self.scale
         for box in self.boxes:
-            x0, y0, x1, y1 = box.rect
-            if box.on:
-                self.canvas.create_rectangle(x0 * s, y0 * s, (x1 + 1) * s, (y1 + 1) * s,
-                                             fill="black", outline="", tags="box")
-            else:  # outlined only, so the user can see what they chose to leave visible
-                self.canvas.create_rectangle(x0 * s, y0 * s, (x1 + 1) * s, (y1 + 1) * s,
-                                             outline="#ff3b30", dash=(4, 3), width=2, tags="box")
+            x0, y0, x1, y1 = box.rect[0] * s, box.rect[1] * s, (box.rect[2] + 1) * s, (box.rect[3] + 1) * s
+            if box.on:  # the fill is what gets exported; the thin outline is preview only
+                self.canvas.create_rectangle(x0, y0, x1, y1, fill=self._box_color(box), outline=ACCENT,
+                                             width=1, tags="box")
+            else:
+                self.canvas.create_rectangle(x0, y0, x1, y1, outline=DANGER, dash=(4, 3), width=1, tags="box")
+        self.swatch.configure(bg="#808080" if self.fill == "match" else _hex(self.fill))
         on = sum(box.on for box in self.boxes)
+        self.clear_button.configure(text="Restore all" if self.boxes and not on else "Clear all")
         off = len(self.boxes) - on
-        self.count.configure(text=f"{on} redaction{'' if on == 1 else 's'}"
-                                  + (f", {off} turned off" if off else ""))
+        self.count_text = f"{on} redacted" + (f", {off} off" if off else "")
+        self.status.configure(text=self._status_text())
+
+    def _status_text(self):
+        if self.picking:
+            return "Click the image to pick a fill colour. Esc cancels."
+        return f"{self.count_text}  -  {self.hint}" if self.ready else self.hint
 
     def _to_crop(self, x, y):
         return (min(max(round(x / self.scale), 0), self.crop.width - 1),
@@ -814,14 +885,18 @@ class ReviewWindow:
         return [b for b in self.boxes if b.rect[0] <= cx <= b.rect[2] and b.rect[1] <= cy <= b.rect[3]]
 
     def press(self, event):
+        if self.picking:  # eyedropper: one click picks the fill colour
+            self.picking = False
+            self.canvas.configure(cursor="tcross")
+            self.set_fill(_hex(self.crop.convert("RGB").getpixel(self._to_crop(event.x, event.y))))
+            return
         self.start, self.dragging = (event.x, event.y), False
 
     def drag(self, event):
         if self.start and (self.dragging or abs(event.x - self.start[0]) + abs(event.y - self.start[1]) > 4):
             self.dragging = True
             self.canvas.delete("draft")
-            self.canvas.create_rectangle(*self.start, event.x, event.y, outline="#00a8ff",
-                                         width=2, tags="draft")
+            self.canvas.create_rectangle(*self.start, event.x, event.y, outline=ACCENT, width=1, tags="draft")
 
     def release(self, event):
         if not self.start:
@@ -841,16 +916,57 @@ class ReviewWindow:
 
     def hover(self, event):
         hits = self._boxes_at(event.x, event.y)
-        text = "; ".join(("Redacted: " if b.on else "Visible (click to redact): ") + b.reason
-                         for b in hits)
-        self.status.configure(text=text or self.hint)
+        text = "; ".join(("Redacted: " if b.on else "Visible: ") + b.reason for b in hits)
+        self.status.configure(text=text or self._status_text())
+
+    def toggle_all(self):
+        """Clear every redaction, or bring them all back if none are on."""
+        turn_on = not any(box.on for box in self.boxes)
+        for box in self.boxes:
+            box.on = turn_on
+        self.redraw()
+
+    # ---- fill colour
+    def fill_menu(self):
+        menu = tk.Menu(self.win, tearoff=0, bg=HOVER, fg=FG, activebackground=ACCENT,
+                       activeforeground="white", bd=0, font=FONT)
+        for value, label in FILL_CHOICES:
+            menu.add_command(label=("\u2713  " if self.fill == value else "     ") + label,
+                             command=lambda value=value: self.set_fill(value))
+        custom = self.fill not in dict(FILL_CHOICES)
+        menu.add_command(label=("\u2713  " if custom else "     ") + "Pick from image",
+                         command=self.start_picking)
+        menu.add_command(label="     Custom colour...", command=self.custom_fill)
+        menu.update_idletasks()
+        menu.tk_popup(self.fill_button.winfo_rootx(),
+                      self.fill_button.winfo_rooty() - menu.winfo_reqheight() - 4)
+
+    def start_picking(self):
+        self.picking = True
+        self.canvas.configure(cursor="crosshair")
+        self.status.configure(text=self._status_text())
+
+    def custom_fill(self):
+        _, color = colorchooser.askcolor(color=None if self.fill == "match" else _hex(self.fill),
+                                         parent=self.win, title="Fill colour")
+        if color:
+            self.set_fill(color)
+
+    def set_fill(self, fill):
+        self.fill = fill
+        self.settings["fill"] = fill
+        try:
+            save_settings(self.settings)
+        except OSError:
+            log.exception("could not save settings")
+        self.redraw()
 
     # ---- export
     def _export(self, action):
         if not self.ready:
             return
         try:
-            action(render(self.crop, [b.rect for b in self.boxes if b.on]))
+            action(render(self.crop, [b.rect for b in self.boxes if b.on], self.fill))
         except Exception:
             log.exception("export failed")
             self.status.configure(text=f"Export failed. Details: {ERROR_LOG}")
@@ -875,6 +991,14 @@ class ReviewWindow:
             self.settings["save_dir"] = str(Path(path).parent)
             save_settings(self.settings)
             self._export(lambda img: write_png(img, path))
+
+    def escape(self):
+        if self.picking:  # Esc leaves the eyedropper first, then closes
+            self.picking = False
+            self.canvas.configure(cursor="tcross")
+            self.redraw()
+        else:
+            self.close()
 
     def close(self):
         self.win.destroy()

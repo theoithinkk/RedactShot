@@ -221,6 +221,18 @@ LIGHT = ((255, 255, 255), (16, 24, 32), (0, 115, 187))
 DARK = ((15, 20, 26), (230, 233, 236), (66, 184, 255))
 
 
+def test_fill_colors():
+    for page in ((255, 255, 255), (15, 27, 42)):  # light and dark console backgrounds
+        img = Image.new("RGB", (120, 40), page)
+        ImageDraw.Draw(img).text((20, 12), "AKIAIOSFODNN7EXAMPLE", fill=(200, 30, 30))
+        box = (18, 10, 110, 26)
+        for fill, expected in (("match", page), ("#123456", (0x12, 0x34, 0x56)), ("black", (0, 0, 0))):
+            out = rs.render(img, [box], fill)
+            colors = out.crop((box[0], box[1], box[2] + 1, box[3] + 1)).getcolors()
+            assert colors == [(colors[0][0], expected)], (fill, page, colors)  # one flat colour, text gone
+    assert rs.match_color(Image.new("RGB", (4, 4), (9, 9, 9)), (0, 0, 3, 3)) == (0, 0, 0)  # no ring: black
+
+
 def console_screen(theme, font_file, size):
     """A fake AWS security-credentials page. Returns (image, {secret: bbox}, harmless words)."""
     bg, fg, accent = theme

@@ -1,0 +1,12 @@
+# Screen capture, drawing the black boxes, PNG export
+pillow>=12.2
+# Clipboard (CF_DIB plus the history and cloud-sync opt-out formats)
+pywin32>=311
+# Bindings for Windows.Media.Ocr, the on-device OCR engine built into Windows
+winrt-runtime>=4.2
+winrt-Windows.Foundation
+winrt-Windows.Foundation.Collections
+winrt-Windows.Globalization
+winrt-Windows.Graphics.Imaging
+winrt-Windows.Media.Ocr
+winrt-Windows.Storage.Streams

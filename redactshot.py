@@ -1,0 +1,959 @@
+"""RedactShot: a region screenshot tool that blacks out credentials before the image leaves memory.
+
+Press Ctrl+Shift+S (and, unless --keep-os-shortcuts is given, Win+Shift+S or PrintScreen),
+drag a region, and RedactShot finds sensitive text with on-device Windows OCR. A review
+window shows the result exactly as it will be exported; adjust the boxes, then copy or save.
+"""
+import asyncio
+import ctypes
+import difflib
+import io
+import ipaddress
+import json
+import logging
+import math
+import os
+import queue
+import re
+import string
+import struct
+import sys
+import threading
+import time
+import tkinter as tk
+from ctypes import wintypes
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from tkinter import filedialog, ttk
+
+import pywintypes
+import win32clipboard
+from PIL import Image, ImageDraw, ImageEnhance, ImageGrab, ImageTk
+
+APP_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "RedactShot"
+TERMS_FILE = APP_DIR / "terms.txt"
+SETTINGS_FILE = APP_DIR / "settings.json"
+ERROR_LOG = APP_DIR / "error.log"
+DEFAULT_SAVE_DIR = Path.home() / "Pictures" / "RedactShot"
+
+log = logging.getLogger("redactshot")
+
+
+# --------------------------------------------------------------------------- detection
+# Everything in this section is pure: OCR words in, boxes out. That keeps the rules testable
+# without OCR, and it is the part worth reading first.
+#
+# A line is a list of words; a word is (text, (x, y, w, h)) in pixels of the captured crop.
+# Whole OCR words are redacted, never slices of a word, so a partly wrong match still
+# covers the full value.
+
+PAD = 3  # pixels of margin around each word box, so anti-aliased glyph edges are covered
+
+LABELS = (
+    "access key id", "secret access key", "session token", "account id", "account number",
+    "canonical user id", "root user email", "email address", "phone number", "mfa device",
+    "account name", "public ipv4",  # OCR sometimes drops an IP's dots; the label still finds it
+)
+# Generic labels such as "access key" or "password" are left out on purpose: they also
+# appear on buttons ("Create access key"), and the word after a button is not a secret.
+_LABEL_RES = [(label, re.compile(r"\b" + r"\s+".join(label.split()) + r"\b", re.IGNORECASE))
+              for label in LABELS]
+
+# OCR often reads I as l or |. Access key IDs are uppercase, so match them on an uppercased copy.
+_KEY_CASE = str.maketrans(string.ascii_lowercase + "|", string.ascii_uppercase + "I")
+# Letters OCR confuses with digits; only applied inside runs that are mostly digits.
+_DIGIT_LOOKALIKES = str.maketrans("OoIl|SB", "0011158")
+
+_SEP = r"(?:\s?[-\u2010-\u2015]\s?|\s)?"  # 4-4-4 grouping: hyphen (OCR may space it) or space
+_PHONE_RE = re.compile(
+    r"(?<![\w+])(?:"
+    r"\+\d{1,3}(?:[\s.-]?\(?\d{1,4}\)?){2,5}"  # international: requires the leading +
+    r"|\(\d{3}\)\s?\d{3}[\s.-]\d{4}"           # (206) 555-0100
+    r"|\d{3}[.-]\d{3}[.-]\d{4}"                # 206-555-0100; dates are 4-2-2 so never match
+    r")(?!\w)")
+_TOKEN_RE = re.compile(r"[A-Za-z0-9/+=]{16,}")
+_EDGE_PUNCT_RE = re.compile(r"^[^A-Za-z0-9/+=]+|[^A-Za-z0-9/+=]+$")
+_CAP_WORD_RE = re.compile(r"[A-Z][a-z]{2,}")
+_ACRONYM_RE = re.compile(r"[A-Z0-9]{0,4}")
+
+
+def _is_public_ip(text):
+    """Public addresses only: private VPC ranges, loopback and 0.0.0.0 stay readable."""
+    try:
+        return ipaddress.ip_address(text).is_global
+    except ValueError:
+        return False
+
+
+def _phone_length_ok(text):
+    return 8 <= sum(c.isdigit() for c in text) <= 15
+
+
+# (reason, regex, which copy of the line text it runs on, extra check on the matched text)
+PATTERNS = (
+    ("AWS access key ID",
+     re.compile(r"(?<![A-Z0-9])(?:A[KS][IL1]A|A[IL1]DA|AR[O0]A|A[IL1]PA|ANPA|ANVA|AGPA|ABIA|ACCA)"
+                r"[A-Z0-9]{12,20}(?![A-Z0-9])"),  # 16 after the prefix; OCR can add or drop some
+     "upper", None),
+    ("AWS account ID", re.compile(rf"(?<!\d)\d{{4}}{_SEP}\d{{4}}{_SEP}\d{{4}}(?!\d)"), "digits", None),
+    # OCR sometimes reads "rn" as "m", hence "am:aws". The ARN runs until the colons stop.
+    ("ARN", re.compile(r"(?i)\b(?:arn|am)\s?:\s?aws[\w-]*(?:\s?:\s?[^\s:]*)*"), "raw", None),
+    ("email address", re.compile(r"[\w.+%-]+\s?@\s?[\w-]+(?:\s?\.[\w-]+)*"), "raw", None),
+    ("public IP address", re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\d)"), "raw", _is_public_ip),
+    ("phone number", _PHONE_RE, "raw", _phone_length_ok),
+    ("key fingerprint",
+     re.compile(r"(?i)(?<![0-9a-f:])[0-9a-f]{2}(?:\s?:\s?[0-9a-f]{2}){7,}(?![0-9a-f])"), "raw", None),
+)
+
+
+def _fix_digits(text):
+    """Undo OCR letter-for-digit swaps inside mostly-digit runs (1234567B9O12 -> 123456789012).
+
+    The output has the same length as the input, so match offsets still line up with words.
+    """
+    def fix(match):
+        run = match.group()
+        mostly_digits = len(run) >= 4 and sum(c.isdigit() for c in run) >= 0.6 * len(run)
+        return run.translate(_DIGIT_LOOKALIKES) if mostly_digits else run
+    return re.sub(r"[A-Za-z0-9|]+", fix, text)
+
+
+def _join(words):
+    """Join a line's words with single spaces and remember each word's character span."""
+    spans, pos = [], 0
+    for text, _ in words:
+        spans.append((pos, pos + len(text)))
+        pos += len(text) + 1
+    return " ".join(text for text, _ in words), spans
+
+
+def _words_in(spans, start, end):
+    """First and last index of the words a character range touches."""
+    touched = [i for i, (s, e) in enumerate(spans) if s < end and e > start]
+    return touched[0], touched[-1]
+
+
+def _camel_name(token):
+    """True for policy and role names like AmazonEC2FullAccess: capitalised words plus short
+    acronyms. Random keys essentially never decompose this way."""
+    words = _CAP_WORD_RE.findall(token)
+    rest = _CAP_WORD_RE.split(token)
+    return (len(words) >= 2 and sum(map(len, words)) >= 0.6 * len(token)
+            and all(_ACRONYM_RE.fullmatch(piece) for piece in rest))
+
+
+def _looks_like_secret(token):
+    """Secret keys, session tokens and hex IDs, but not ordinary words, paths or policy names."""
+    upper = sum(c.isupper() for c in token)
+    lower = sum(c.islower() for c in token)
+    digits = sum(c.isdigit() for c in token)
+    if not upper and not lower:
+        return False  # pure numbers are the account-ID and phone rules' business
+    if "/" in token and not (upper and lower):
+        return False  # a lowercase path, not base64
+    if not digits and (upper < 2 or lower < 2):
+        return False  # one long word; a digit-free key fragment still mixes case heavily
+    return not _camel_name(token)
+
+
+def _pattern_hits(words):
+    """Regex rules over the joined line, so a match OCR split into several words hits them all."""
+    raw, spans = _join(words)
+    variants = {"raw": raw, "upper": raw.translate(_KEY_CASE), "digits": _fix_digits(raw)}
+    for reason, regex, variant, check in PATTERNS:
+        for match in regex.finditer(variants[variant]):
+            if check is None or check(match.group()):
+                yield (*_words_in(spans, match.start(), match.end()), reason)
+    for i, (text, _) in enumerate(words):
+        # The whole word must be key-like. Hyphenated resource IDs (i-0abc..., vol-...) are not
+        # secrets and are everywhere in console screenshots, so they stay readable.
+        token = _EDGE_PUNCT_RE.sub("", text)
+        if _TOKEN_RE.fullmatch(token) and _looks_like_secret(token):
+            yield i, i, "secret key or token"
+
+
+def _norm(text):
+    """Comparison form for user terms: lowercase, digits fixed, only letters, digits, @ and dot."""
+    return re.sub(r"[^a-z0-9@.]", "", _fix_digits(text).lower())
+
+
+def _term_hits(words, terms):
+    """Windows of 1-5 consecutive words that contain a user term or nearly equal it."""
+    norms = [_norm(text) for text, _ in words]
+    candidates = []
+    for term in filter(None, map(_norm, terms)):
+        for i in range(len(words)):
+            for j in range(i, min(i + 5, len(words))):
+                window = "".join(norms[i:j + 1])
+                if len(term) < 4:
+                    score = float(i == j and window == term)  # short terms: whole words only
+                elif term in window:
+                    score = 1.0
+                else:
+                    matcher = difflib.SequenceMatcher(None, window, term)
+                    score = matcher.ratio() if matcher.real_quick_ratio() >= 0.85 else 0.0
+                if score >= 0.85:
+                    candidates.append((-score, j - i, i, j))
+    # Best and tightest windows first, so a neighbouring word is not dragged into the box.
+    taken, hits = set(), []
+    for _, _, i, j in sorted(candidates):
+        if taken.isdisjoint(range(i, j + 1)):
+            taken.update(range(i, j + 1))
+            hits.append((i, j))
+    return hits
+
+
+def _gap(a, b):
+    return b[1][0] - (a[1][0] + a[1][2])
+
+
+def _run_end(words, start, height):
+    """Last index of the run of words from `start`; a gap over 3 text heights is a column break."""
+    end = start
+    while end + 1 < len(words) and _gap(words[end], words[end + 1]) <= 3 * height:
+        end += 1
+    return end
+
+
+def _label_hits(lines):
+    """Values beside a field label: right of it on the same OCR line, else on the line below."""
+    for li, words in enumerate(lines):
+        text, spans = _join(words)
+        for label, regex in _LABEL_RES:
+            for match in regex.finditer(text):
+                first, last = _words_in(spans, match.start(), match.end())
+                reason = f"value of '{label}'"
+                rects = [rect for _, rect in words[first:last + 1]]
+                top = min(r[1] for r in rects)
+                height = max(r[3] for r in rects)
+                left, right = min(r[0] for r in rects), max(r[0] + r[2] for r in rects)
+
+                if last + 1 < len(words) and _gap(words[last], words[last + 1]) <= 3 * height:
+                    yield li, last + 1, _run_end(words, last + 1, height), reason
+                    continue
+
+                def overlaps(word):
+                    return word[1][0] < right and word[1][0] + word[1][2] > left
+
+                below = []
+                for lj, other in enumerate(lines):
+                    other_top = min((r[1] for _, r in other), default=None)
+                    if (other_top is not None and top + 0.5 * height <= other_top <= top + 2.5 * height
+                            and any(map(overlaps, other))):
+                        below.append((other_top, lj))
+                if below:
+                    lj = min(below)[1]
+                    other, i = lines[lj], 0
+                    while i < len(other):
+                        j = _run_end(other, i, height)
+                        if any(map(overlaps, other[i:j + 1])):
+                            yield lj, i, j, reason
+                        i = j + 1
+
+
+def _boxes_for(lines, hits, size):
+    """One padded, clamped box per run of hit words; overlapping hits on a line become one box."""
+    merged = []
+    for li, a, b, reason in sorted(hits):
+        if merged and merged[-1][0] == li and a <= merged[-1][2]:
+            _, a0, b0, reasons = merged[-1]
+            merged[-1] = (li, a0, max(b, b0), reasons | {reason})
+        else:
+            merged.append((li, a, b, {reason}))
+    width, height = size
+    boxes = []
+    for li, a, b, reasons in merged:
+        rects = [rect for _, rect in lines[li][a:b + 1]]
+        x0 = max(0, math.floor(min(r[0] for r in rects) - PAD))
+        y0 = max(0, math.floor(min(r[1] for r in rects) - PAD))
+        x1 = min(width - 1, math.ceil(max(r[0] + r[2] for r in rects) + PAD))
+        y1 = min(height - 1, math.ceil(max(r[1] + r[3] for r in rects) + PAD))
+        boxes.append(((x0, y0, x1, y1), ", ".join(sorted(reasons))))
+    return boxes
+
+
+def detect(lines, size, terms=()):
+    """Find sensitive text in OCR output.
+
+    lines: OCR lines, each a list of (text, (x, y, w, h)) words in image pixels.
+    size: (width, height) of the image, used to clamp the padded boxes.
+    terms: user terms from terms.txt.
+    Returns [((x0, y0, x1, y1), reason)] with inclusive pixel corners.
+    """
+    hits = []
+    for li, words in enumerate(lines):
+        hits += [(li, a, b, reason) for a, b, reason in _pattern_hits(words)]
+        hits += [(li, a, b, "user term") for a, b in _term_hits(words, terms)]
+    hits += _label_hits(lines)
+    return _boxes_for(lines, hits, size)
+
+
+def _overlap(a, b):
+    """Intersection area as a fraction of the smaller box."""
+    w = min(a[2], b[2]) - max(a[0], b[0])
+    h = min(a[3], b[3]) - max(a[1], b[1])
+    if w <= 0 or h <= 0:
+        return 0.0
+    smaller = min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
+    return w * h / max(1, smaller)
+
+
+def merge_boxes(boxes):
+    """Fold together boxes that mostly overlap, which is the same text found at two OCR scales."""
+    out = []
+    for rect, reason in boxes:
+        for i, (other, other_reason) in enumerate(out):
+            if _overlap(rect, other) >= 0.5:
+                union = (min(rect[0], other[0]), min(rect[1], other[1]),
+                         max(rect[2], other[2]), max(rect[3], other[3]))
+                reasons = set(other_reason.split(", ")) | set(reason.split(", "))
+                out[i] = (union, ", ".join(sorted(reasons)))
+                break
+        else:
+            out.append((rect, reason))
+    return out
+
+
+# --------------------------------------------------------------------------- OCR
+# Windows.Media.Ocr runs on the device. A cloud OCR API would mean uploading an unredacted
+# root-console screenshot to a third party, which is the leak this tool exists to prevent.
+
+def _ocr_engine():
+    from winrt.windows.globalization import Language
+    from winrt.windows.media.ocr import OcrEngine
+    engine = OcrEngine.try_create_from_user_profile_languages()
+    if engine is None:  # the profile languages may have no OCR pack installed
+        engine = OcrEngine.try_create_from_language(Language("en-US"))
+    if engine is None:
+        raise RuntimeError("no Windows OCR language is installed")
+    return engine, OcrEngine.max_image_dimension
+
+
+OCR_SCALES = (2.0, 3.0, 3.5)
+
+
+def ocr_scales(size, max_dim):
+    """Upscale factors to OCR at, capped so the image stays within the engine's size limit.
+
+    Small UI text reads far better enlarged, and each scale makes different mistakes (a line
+    read at 3x can be skipped entirely at 2x), so every scale runs and detections are combined.
+    On 40 synthetic console renders, 2x alone missed 12 of 240 planted secrets, 2x+3x missed 6,
+    and 2x+3x+3.5x missed 3, for about 45% more scan time.
+    """
+    cap = max_dim / max(size)
+    return sorted({min(scale, cap) for scale in OCR_SCALES})
+
+
+async def _recognize(engine, img, scale):
+    from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
+    from winrt.windows.storage.streams import DataWriter
+    big = img.resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))), Image.LANCZOS)
+    writer = DataWriter()
+    writer.write_bytes(big.convert("RGBA").tobytes("raw", "BGRA"))
+    bitmap = SoftwareBitmap.create_copy_from_buffer(
+        writer.detach_buffer(), BitmapPixelFormat.BGRA8, big.width, big.height)
+    result = await engine.recognize_async(bitmap)
+    sx, sy = img.width / big.width, img.height / big.height
+    return [[(w.text, (w.bounding_rect.x * sx, w.bounding_rect.y * sy,
+                       w.bounding_rect.width * sx, w.bounding_rect.height * sy))
+             for w in line.words]
+            for line in result.lines]
+
+
+def ocr_lines(img, scale=2.0):
+    """OCR one image at one scale; returns lines of (text, (x, y, w, h)) in image pixels."""
+    engine, _ = _ocr_engine()
+    return asyncio.run(_recognize(engine, img, scale))
+
+
+def scan(img, terms=()):
+    """OCR at every scale and detect; returns (merged boxes, [(scale, seconds)])."""
+    engine, max_dim = _ocr_engine()
+    boxes, timings = [], []
+    for scale in ocr_scales(img.size, max_dim):
+        start = time.perf_counter()
+        boxes += detect(asyncio.run(_recognize(engine, img, scale)), img.size, terms)
+        timings.append((scale, time.perf_counter() - start))
+    return merge_boxes(boxes), timings
+
+
+# --------------------------------------------------------------------------- export
+
+def render(img, rects):
+    """Burn solid black boxes into a copy. Never blur or pixelate: mosaicked text can be
+    recovered (the Depix tool does exactly that), a solid fill cannot."""
+    out = img.convert("RGB")  # always a new image; the crop itself is never modified
+    draw = ImageDraw.Draw(out)
+    for rect in rects:
+        draw.rectangle(rect, fill="black")
+    out.info.clear()
+    return out
+
+
+def write_png(img, path):
+    """Plain PNG: no text, EXIF or ICC chunks, so the file carries no metadata."""
+    clean = img.convert("RGB")
+    clean.info.clear()
+    clean.save(path, "PNG")
+
+
+def default_name():
+    return f"redactshot_{datetime.now():%Y%m%d_%H%M%S}.png"
+
+
+def save_png(img, folder):
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    base = path = folder / default_name()
+    n = 2
+    while path.exists():  # two saves in the same second must not overwrite each other
+        path = base.with_stem(f"{base.stem}-{n}")
+        n += 1
+    write_png(img, path)
+    return path
+
+
+def copy_to_clipboard(img):
+    """Put the image on the clipboard as CF_DIB and opt it out of clipboard history and cloud
+    sync, so a missed redaction does not linger in Win+V or reach other devices."""
+    buffer = io.BytesIO()
+    img.convert("RGB").save(buffer, "BMP")
+    dib = buffer.getvalue()[14:]  # CF_DIB is a BMP file without its 14-byte file header
+    for _ in range(20):
+        try:
+            win32clipboard.OpenClipboard()
+            break
+        except pywintypes.error:
+            time.sleep(0.05)  # another program is holding the clipboard open
+    else:
+        raise RuntimeError("the clipboard is busy")
+    try:
+        win32clipboard.EmptyClipboard()
+        win32clipboard.SetClipboardData(win32clipboard.CF_DIB, dib)
+        off = struct.pack("<I", 0)
+        for name in ("CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"):
+            win32clipboard.SetClipboardData(win32clipboard.RegisterClipboardFormat(name), off)
+    finally:
+        win32clipboard.CloseClipboard()
+
+
+# --------------------------------------------------------------------------- settings and terms
+
+TERMS_TEMPLATE = """\
+# RedactShot user terms. Anything listed here is blacked out wherever it appears.
+# One term per line; lines starting with # are ignored. Matching ignores case,
+# spaces and punctuation, and tolerates small OCR mistakes.
+#
+# Good things to list:
+#   your 12-digit AWS account ID
+#   your root user email address
+#   your AWS account name or alias
+#
+# Never put secret access keys or passwords here: this is a plain text file.
+# It lives in %APPDATA%\\RedactShot, outside the code folder, so it cannot be committed.
+"""
+
+
+def load_terms(path=TERMS_FILE):
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(TERMS_TEMPLATE, encoding="utf-8")
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return [line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")]
+
+
+def load_settings():
+    try:
+        return json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(settings):
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    SETTINGS_FILE.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- Win32 plumbing
+# Own WinDLL instances so these argtypes do not leak into other users of ctypes.windll.
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+LRESULT = ctypes.c_ssize_t  # pointer-sized; the default c_int return overflows on 64-bit
+HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [("vkCode", wintypes.DWORD), ("scanCode", wintypes.DWORD), ("flags", wintypes.DWORD),
+                ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+
+user32.SetWindowsHookExW.argtypes = (ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD)
+user32.SetWindowsHookExW.restype = wintypes.HHOOK
+user32.CallNextHookEx.argtypes = (wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+user32.CallNextHookEx.restype = LRESULT
+user32.UnhookWindowsHookEx.argtypes = (wintypes.HHOOK,)
+user32.RegisterHotKey.argtypes = (wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT)
+user32.GetMessageW.argtypes = (ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT)
+user32.PostThreadMessageW.argtypes = (wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+user32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
+user32.GetAsyncKeyState.restype = ctypes.c_short
+user32.keybd_event.argtypes = (wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t)
+user32.GetSystemMetrics.argtypes = (ctypes.c_int,)
+user32.MessageBoxW.argtypes = (wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT)
+user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+user32.GetAncestor.restype = wintypes.HWND
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+user32.AttachThreadInput.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
+user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+kernel32.GetModuleHandleW.argtypes = (wintypes.LPCWSTR,)
+kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+WM_HOTKEY, WM_KEYDOWN, WM_SYSKEYDOWN = 0x0312, 0x0100, 0x0104
+WM_REHOOK = 0x8000 + 1  # WM_APP + 1: our own "reinstall the hook" thread message
+WH_KEYBOARD_LL, HC_ACTION = 13, 0
+MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT = 0x2, 0x4, 0x4000
+VK_SHIFT, VK_LWIN, VK_RWIN, VK_SNAPSHOT = 0x10, 0x5B, 0x5C, 0x2C
+VK_MASK = 0xE8  # unassigned virtual key, tapped so a lone Win release does not open Start
+KEYEVENTF_KEYUP = 0x2
+SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN = 76, 77
+MB_ICONWARNING, MB_TOPMOST = 0x30, 0x40000
+GA_ROOT = 2
+HOTKEY_ID = 1
+
+
+def _pressed(vk):
+    return bool(user32.GetAsyncKeyState(vk) & 0x8000)
+
+
+def bring_to_front(win):
+    """Give a new window keyboard focus while another app is in the foreground. Windows only
+    lets the foreground thread hand over focus, so briefly share its input queue."""
+    win.update_idletasks()
+    hwnd = user32.GetAncestor(win.winfo_id(), GA_ROOT)
+    other = user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), None)
+    mine = kernel32.GetCurrentThreadId()
+    attached = other not in (0, mine) and user32.AttachThreadInput(other, mine, True)
+    try:
+        win.lift()
+        user32.SetForegroundWindow(hwnd)
+        win.focus_force()
+    finally:
+        if attached:
+            user32.AttachThreadInput(other, mine, False)
+
+
+class KeyListener(threading.Thread):
+    """Owns the global shortcuts.
+
+    Hotkey messages and low-level hook callbacks are delivered to the thread that registered
+    them, so this thread runs its own Win32 message loop. It never touches Tk; it only puts
+    ("trigger",) on a queue that the Tk thread polls.
+    """
+
+    def __init__(self, events, take_os_keys):
+        super().__init__(name="keys", daemon=True)
+        self.events = events
+        self.take_os_keys = take_os_keys
+        self.ready = threading.Event()
+        self.ok = False
+        self.thread_id = None
+        self._hook = None
+        self._held = set()  # trigger keys whose key-down was swallowed, so their key-up is too
+        self._proc = HOOKPROC(self._on_key)  # keep a reference: a collected callback crashes
+
+    def run(self):
+        self.thread_id = kernel32.GetCurrentThreadId()
+        # RegisterHotKey fails if the combination is taken, which is also the single-instance check.
+        # A global hotkey is seen before any app's own shortcuts, so it beats Edge's web capture.
+        modifiers = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT
+        self.ok = bool(user32.RegisterHotKey(None, HOTKEY_ID, modifiers, ord("S")))
+        if self.ok and self.take_os_keys:
+            self._install_hook()
+        self.ready.set()
+        msg = wintypes.MSG()
+        while self.ok and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == WM_HOTKEY:
+                self.events.put(("trigger",))
+            elif msg.message == WM_REHOOK:
+                self._install_hook()
+
+    def rehook(self):
+        """Reinstall the hook from the key thread. Windows silently removes a low-level hook that
+        once responds too slowly, so this runs after every capture as cheap insurance."""
+        if self.take_os_keys and self.thread_id:
+            user32.PostThreadMessageW(self.thread_id, WM_REHOOK, 0, 0)
+
+    def _install_hook(self):
+        if self._hook:
+            user32.UnhookWindowsHookEx(self._hook)
+        self._hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._proc, kernel32.GetModuleHandleW(None), 0)
+        if not self._hook:
+            log.error("keyboard hook not installed", exc_info=ctypes.WinError(ctypes.get_last_error()))
+
+    def _on_key(self, code, wparam, lparam):
+        # Runs inside every keystroke on the system, so it only decides and enqueues.
+        try:
+            if code == HC_ACTION and self._swallow(KBDLLHOOKSTRUCT.from_address(lparam).vkCode,
+                                                   wparam in (WM_KEYDOWN, WM_SYSKEYDOWN)):
+                return 1  # swallowed: Snipping Tool never sees the key
+        except Exception:
+            log.exception("keyboard hook error")
+        return user32.CallNextHookEx(None, code, wparam, lparam)
+
+    def _swallow(self, vk, down):
+        if not down:
+            if vk in self._held:
+                self._held.discard(vk)
+                return True
+            return False
+        win = _pressed(VK_LWIN) or _pressed(VK_RWIN)
+        if vk == VK_SNAPSHOT or (vk == ord("S") and win and _pressed(VK_SHIFT)):
+            if vk not in self._held:  # the first key-down, not auto-repeat
+                self._held.add(vk)
+                self.events.put(("trigger",))
+            if win:
+                # With the combo swallowed, Windows would see a lone Win tap on release and open
+                # Start. A dummy key in between stops that (the AutoHotkey "mask key" trick).
+                user32.keybd_event(VK_MASK, 0, 0, 0)
+                user32.keybd_event(VK_MASK, 0, KEYEVENTF_KEYUP, 0)
+            return True
+        return False
+
+
+# --------------------------------------------------------------------------- windows
+
+class CaptureOverlay:
+    """Full-screen, dimmed, frozen copy of the desktop. Drag to pick a region; Esc, right-click
+    or a click without a drag cancels."""
+
+    def __init__(self, root, shot, origin, on_done):
+        self.shot, self.on_done, self.start = shot, on_done, None
+        self.win = tk.Toplevel(root)
+        self.win.title("RedactShot Capture")
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.geometry(f"{shot.width}x{shot.height}+{origin[0]}+{origin[1]}")  # "+-1920" is valid Tk
+        self.photo = ImageTk.PhotoImage(ImageEnhance.Brightness(shot).enhance(0.6))
+        self.canvas = tk.Canvas(self.win, width=shot.width, height=shot.height,
+                                highlightthickness=0, cursor="crosshair")
+        self.canvas.pack()
+        self.canvas.create_image(0, 0, anchor="nw", image=self.photo)
+        self.rect = self.canvas.create_rectangle(0, 0, 0, 0, outline="#00a8ff", width=2, state="hidden")
+        self.canvas.bind("<ButtonPress-1>", self.press)
+        self.canvas.bind("<B1-Motion>", self.drag)
+        self.canvas.bind("<ButtonRelease-1>", self.release)
+        self.canvas.bind("<ButtonPress-3>", lambda _e: self.finish(None))
+        self.win.bind("<Escape>", lambda _e: self.finish(None))
+        bring_to_front(self.win)
+
+    def _clamp(self, event):
+        return (min(max(event.x, 0), self.shot.width), min(max(event.y, 0), self.shot.height))
+
+    def press(self, event):
+        self.start = self._clamp(event)
+
+    def drag(self, event):
+        if self.start:
+            self.canvas.coords(self.rect, *self.start, *self._clamp(event))
+            self.canvas.itemconfigure(self.rect, state="normal")
+
+    def release(self, event):
+        if not self.start:
+            return
+        (x0, y0), (x1, y1) = self.start, self._clamp(event)
+        box = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+        too_small = box[2] - box[0] < 5 or box[3] - box[1] < 5  # a click, not a drag
+        self.finish(None if too_small else self.shot.crop(box))
+
+    def finish(self, crop):
+        self.win.destroy()
+        self.shot = self.photo = None  # the full-screen grab is no longer referenced
+        self.on_done(crop)
+
+
+@dataclass
+class Box:
+    rect: tuple  # (x0, y0, x1, y1), inclusive, in crop pixels
+    reason: str
+    on: bool = True
+
+
+class ReviewWindow:
+    """Shows the crop with its redactions exactly as they will be exported. Export stays
+    disabled until the scan has finished, so nothing unredacted can leave early."""
+
+    HINT = "Click a box to turn it off or on. Drag to add a box. Enter copies."
+
+    def __init__(self, root, crop, settings, on_close):
+        self.crop, self.settings, self.on_close = crop, settings, on_close
+        self.boxes, self.ready, self.start, self.dragging = [], False, None, False
+        self.hint = "Scanning..."
+        self.win = tk.Toplevel(root)
+        self.win.title("RedactShot Review")
+        self.win.attributes("-topmost", True)
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+
+        screen_w, screen_h = self.win.winfo_screenwidth(), self.win.winfo_screenheight()
+        self.scale = min(1.0, 0.85 * screen_w / crop.width, (0.85 * screen_h - 120) / crop.height)
+        preview = crop
+        if self.scale < 1:
+            preview = crop.resize((max(1, round(crop.width * self.scale)),
+                                   max(1, round(crop.height * self.scale))), Image.LANCZOS)
+        self.photo = ImageTk.PhotoImage(preview)
+
+        self.banner = tk.Label(self.win, bg="#b71c1c", fg="white", font=("Segoe UI", 10, "bold"),
+                               padx=10, pady=6, text="OCR failed: nothing was auto-redacted. "
+                                                     "Draw boxes over anything sensitive.")
+        self.canvas = tk.Canvas(self.win, width=preview.width, height=preview.height,
+                                highlightthickness=0, cursor="tcross")
+        self.canvas.pack()
+        self.canvas.create_image(0, 0, anchor="nw", image=self.photo)
+
+        info = ttk.Frame(self.win, padding=(10, 6, 10, 0))
+        info.pack(fill="x")
+        self.status = ttk.Label(info, text=self.hint)
+        self.status.pack(side="left")
+        self.count = ttk.Label(info)
+        self.count.pack(side="right")
+        buttons = ttk.Frame(self.win, padding=10)
+        buttons.pack(fill="x")
+        self.export_buttons = []
+        for text, command in (("Copy to clipboard", self.copy), ("Save", self.save),
+                              ("Save as...", self.save_as)):
+            button = ttk.Button(buttons, text=text, command=command, state="disabled")
+            button.pack(side="left", padx=(0, 6))
+            self.export_buttons.append(button)
+        ttk.Button(buttons, text="Cancel", command=self.close).pack(side="right")
+
+        for sequence, action in (("<Return>", self.copy), ("<Control-c>", self.copy),
+                                 ("<Control-C>", self.copy), ("<Control-s>", self.save),
+                                 ("<Control-S>", self.save), ("<Escape>", self.close)):
+            self.win.bind(sequence, lambda _e, action=action: action())
+        self.canvas.bind("<ButtonPress-1>", self.press)
+        self.canvas.bind("<B1-Motion>", self.drag)
+        self.canvas.bind("<ButtonRelease-1>", self.release)
+        self.canvas.bind("<Motion>", self.hover)
+
+        self.redraw()
+        self.win.update_idletasks()
+        x = (screen_w - self.win.winfo_reqwidth()) // 2
+        y = (screen_h - self.win.winfo_reqheight()) // 2
+        self.win.geometry(f"+{max(0, x)}+{max(0, y)}")
+        bring_to_front(self.win)
+
+    def scan_done(self, found, timings, failed):
+        if failed:
+            self.banner.pack(before=self.canvas, fill="x")
+        self.boxes += [Box(rect, reason) for rect, reason in found]
+        self.ready = True
+        for button in self.export_buttons:
+            button.state(["!disabled"])
+        took = sum(seconds for _, seconds in timings)
+        self.hint = self.HINT + (f"  (scan {took:.1f} s)" if timings else "")
+        self.status.configure(text=self.hint)
+        self.redraw()
+
+    # ---- drawing and editing
+    def redraw(self):
+        self.canvas.delete("box")
+        s = self.scale
+        for box in self.boxes:
+            x0, y0, x1, y1 = box.rect
+            if box.on:
+                self.canvas.create_rectangle(x0 * s, y0 * s, (x1 + 1) * s, (y1 + 1) * s,
+                                             fill="black", outline="", tags="box")
+            else:  # outlined only, so the user can see what they chose to leave visible
+                self.canvas.create_rectangle(x0 * s, y0 * s, (x1 + 1) * s, (y1 + 1) * s,
+                                             outline="#ff3b30", dash=(4, 3), width=2, tags="box")
+        on = sum(box.on for box in self.boxes)
+        off = len(self.boxes) - on
+        self.count.configure(text=f"{on} redaction{'' if on == 1 else 's'}"
+                                  + (f", {off} turned off" if off else ""))
+
+    def _to_crop(self, x, y):
+        return (min(max(round(x / self.scale), 0), self.crop.width - 1),
+                min(max(round(y / self.scale), 0), self.crop.height - 1))
+
+    def _boxes_at(self, x, y):
+        cx, cy = self._to_crop(x, y)
+        return [b for b in self.boxes if b.rect[0] <= cx <= b.rect[2] and b.rect[1] <= cy <= b.rect[3]]
+
+    def press(self, event):
+        self.start, self.dragging = (event.x, event.y), False
+
+    def drag(self, event):
+        if self.start and (self.dragging or abs(event.x - self.start[0]) + abs(event.y - self.start[1]) > 4):
+            self.dragging = True
+            self.canvas.delete("draft")
+            self.canvas.create_rectangle(*self.start, event.x, event.y, outline="#00a8ff",
+                                         width=2, tags="draft")
+
+    def release(self, event):
+        if not self.start:
+            return
+        if self.dragging:
+            self.canvas.delete("draft")
+            (x0, y0), (x1, y1) = self._to_crop(*self.start), self._to_crop(event.x, event.y)
+            self.boxes.append(Box((min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)), "drawn by you"))
+        else:
+            hits = self._boxes_at(event.x, event.y)
+            turn_on = not any(b.on for b in hits)  # overlapping boxes toggle together
+            for box in hits:
+                box.on = turn_on
+        self.start = None
+        self.redraw()
+        self.hover(event)
+
+    def hover(self, event):
+        hits = self._boxes_at(event.x, event.y)
+        text = "; ".join(("Redacted: " if b.on else "Visible (click to redact): ") + b.reason
+                         for b in hits)
+        self.status.configure(text=text or self.hint)
+
+    # ---- export
+    def _export(self, action):
+        if not self.ready:
+            return
+        try:
+            action(render(self.crop, [b.rect for b in self.boxes if b.on]))
+        except Exception:
+            log.exception("export failed")
+            self.status.configure(text=f"Export failed. Details: {ERROR_LOG}")
+            return
+        self.close()
+
+    def copy(self):
+        self._export(copy_to_clipboard)
+
+    def save(self):
+        self._export(lambda img: save_png(img, self.settings.get("save_dir") or DEFAULT_SAVE_DIR))
+
+    def save_as(self):
+        if not self.ready:
+            return
+        folder = Path(self.settings.get("save_dir") or DEFAULT_SAVE_DIR)
+        folder.mkdir(parents=True, exist_ok=True)
+        path = filedialog.asksaveasfilename(parent=self.win, initialdir=str(folder),
+                                            initialfile=default_name(), defaultextension=".png",
+                                            filetypes=[("PNG image", "*.png")])
+        if path:
+            self.settings["save_dir"] = str(Path(path).parent)
+            save_settings(self.settings)
+            self._export(lambda img: write_png(img, path))
+
+    def close(self):
+        self.win.destroy()
+        self.crop = self.photo = None  # drop the unredacted pixels
+        self.boxes = []
+        self.on_close()
+
+
+class App:
+    """Tk-thread coordinator: turns queued events into a capture, a scan and a review."""
+
+    def __init__(self, root, events, listener):
+        self.root, self.events, self.listener = root, events, listener
+        self.busy = False
+        self.review = None
+        self.session = 0
+        self.settings = load_settings()
+
+    def poll(self):
+        try:
+            while True:
+                event = self.events.get_nowait()
+                if event[0] == "trigger":
+                    self.start_capture()
+                elif event[0] == "scanned" and self.review and event[1] == self.session:
+                    self.review.scan_done(*event[2:])
+        except queue.Empty:
+            pass
+        except Exception:
+            log.exception("event handling failed")
+        finally:
+            self.root.after(50, self.poll)
+
+    def start_capture(self):
+        if self.busy:
+            return  # a capture or review is already open
+        self.busy = True
+        try:
+            # Grab first, before any RedactShot window exists, so none of them ends up in the shot.
+            shot = ImageGrab.grab(all_screens=True)
+            origin = (user32.GetSystemMetrics(SM_XVIRTUALSCREEN), user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+            CaptureOverlay(self.root, shot, origin, self.region_selected)
+        except Exception:
+            log.exception("capture failed")
+            self.done()
+
+    def region_selected(self, crop):
+        if crop is None:
+            self.done()
+            return
+        self.session += 1
+        self.review = ReviewWindow(self.root, crop, self.settings, self.done)
+        try:
+            terms = load_terms()  # re-read every time, so edits apply without a restart
+        except OSError:
+            log.exception("could not read terms file")
+            terms = []
+        threading.Thread(target=self.scan_worker, args=(self.session, crop, terms), daemon=True).start()
+
+    def scan_worker(self, session, crop, terms):
+        try:
+            boxes, timings = scan(crop, terms)
+            self.events.put(("scanned", session, boxes, timings, False))
+        except Exception:
+            log.exception("OCR failed")
+            self.events.put(("scanned", session, [], [], True))  # fail closed: banner, manual boxes
+
+    def done(self):
+        self.review = None
+        self.busy = False
+        self.listener.rehook()
+
+
+def main():
+    take_os_keys = "--keep-os-shortcuts" not in sys.argv[1:]
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    handler = logging.FileHandler(ERROR_LOG, encoding="utf-8", delay=True)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    log.addHandler(handler)
+    # pythonw has no console; tracebacks (never captured text or images) go to error.log instead.
+    sys.excepthook = lambda *exc: log.error("unhandled exception", exc_info=exc)
+    threading.excepthook = lambda a: log.error("thread exception",
+                                               exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
+
+    try:  # per-monitor DPI awareness: screen, Tk and image coordinates are all physical pixels
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except (AttributeError, OSError):
+        pass
+
+    events = queue.Queue()
+    listener = KeyListener(events, take_os_keys)
+    listener.start()
+    listener.ready.wait()
+    if not listener.ok:
+        user32.MessageBoxW(None, "RedactShot is already running, or another app owns Ctrl+Shift+S.",
+                           "RedactShot", MB_ICONWARNING | MB_TOPMOST)
+        return 1
+
+    try:
+        load_terms()  # creates the commented template on first run
+    except OSError:
+        log.exception("could not create terms file")
+    root = tk.Tk()
+    root.withdraw()
+    root.report_callback_exception = lambda *exc: log.error("Tk callback failed", exc_info=exc)
+    app = App(root, events, listener)
+    root.after(50, app.poll)
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,128 @@
+# RedactShot
+
+RedactShot is a Windows region-screenshot tool that finds credentials and personal data with on-device OCR and blacks them out before the image ever leaves memory.
+
+I built it to document work in the AWS root console without leaking access keys, account IDs or the root email in screenshots.
+
+## Install and run (PowerShell)
+
+It gets its own virtual environment, so another tool's Python updating cannot break it.
+
+```powershell
+cd $HOME\Documents\RedactShot
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\pythonw.exe redactshot.py          # runs in the background, no console window
+```
+
+`.\.venv\Scripts\pythonw.exe redactshot.py --keep-os-shortcuts` takes only Ctrl+Shift+S and leaves Win+Shift+S and PrintScreen to Windows.
+
+Start it automatically at login with a Startup shortcut:
+
+```powershell
+$startup = [Environment]::GetFolderPath("Startup")
+$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut("$startup\RedactShot.lnk")
+$shortcut.TargetPath = "$HOME\Documents\RedactShot\.venv\Scripts\pythonw.exe"
+$shortcut.Arguments = "`"$HOME\Documents\RedactShot\redactshot.py`""
+$shortcut.WorkingDirectory = "$HOME\Documents\RedactShot"
+$shortcut.Save()
+```
+
+Remove it with `Remove-Item "$([Environment]::GetFolderPath('Startup'))\RedactShot.lnk"`.
+
+Stop it:
+
+```powershell
+Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" | Where-Object CommandLine -like '*redactshot*' | Invoke-CimMethod -MethodName Terminate
+```
+
+Run the tests (they use the real Windows OCR and briefly use the clipboard, then restore its text):
+
+```powershell
+.\.venv\Scripts\python.exe test_redactshot.py
+```
+
+## Using it
+
+| Key or action | Effect |
+| --- | --- |
+| Ctrl+Shift+S, Win+Shift+S, PrintScreen | Freeze the screen and show the capture overlay |
+| Drag | Select the region. Esc, right-click or a plain click cancels |
+| Click a black box | Turn it off (dashed outline, content visible) or back on |
+| Drag on the image | Add your own box |
+| Hover a box | Status bar shows why it was redacted |
+| Enter or Ctrl+C | Copy to clipboard |
+| Ctrl+S | Save to the last folder (default `~\Pictures\RedactShot`) |
+| Save as... | Choose folder and name; the folder is remembered |
+| Esc | Cancel |
+
+Put identifiers that no pattern can recognise, such as your account ID, root email and account name, in `%APPDATA%\RedactShot\terms.txt` (one per line, `#` for comments). The file is created with instructions on first run.
+
+## How it works
+
+1. **Shortcuts.** A background thread registers Ctrl+Shift+S with `RegisterHotKey` and installs a `WH_KEYBOARD_LL` keyboard hook for Win+Shift+S and PrintScreen. The hook swallows those keys so Snipping Tool never opens, and taps an unused key (VK 0xE8) so releasing Win does not open Start. The thread only puts events on a queue; the Tk thread polls it every 50 ms.
+2. **Capture.** The whole virtual screen is grabbed into memory first, then shown dimmed in a borderless topmost window. You drag a rectangle and the crop is taken from the frozen grab.
+3. **OCR.** A worker thread runs `Windows.Media.Ocr` on the crop upscaled 2x, 3x and 3.5x. Word boxes are mapped back to crop pixels.
+4. **Detection** is a pure function from OCR lines to boxes. Rules:
+   - AWS access key IDs (AKIA, ASIA and the other prefixes, tolerant of OCR length errors and I/l swaps).
+   - 12-digit account IDs, including 4-4-4 groups split across several OCR words and digits misread as letters (O, I, l, S, B).
+   - ARNs.
+   - Email addresses.
+   - Public IPv4 addresses.
+   - Phone numbers.
+   - High-entropy tokens (secret keys, session tokens, 64-hex canonical IDs, MFA seeds) and colon-hex fingerprints.
+   - The value beside or below specific field labels such as "Secret access key" or "Account ID".
+   - Your terms, with fuzzy matching.
+5. **Review.** The crop is shown with the boxes drawn exactly as they will be exported. Export buttons stay disabled until the scan finishes.
+6. **Export.** Solid black rectangles are burned into a copy. The copy goes to the clipboard as CF_DIB, opted out of clipboard history and cloud sync, or is saved as a metadata-free PNG.
+
+## Threat model
+
+**Protects against:** accidentally publishing credentials or personal data in documentation screenshots. That covers keys, account IDs, ARNs, emails, public IPs and phone numbers you did not notice in the frame, whether the image goes to a blog, GitHub, a ticket or chat.
+
+**Does not protect against:**
+- OCR misses. Text OCR cannot read is not detected: very small or stylised fonts, text inside images or icons, text over busy backgrounds, and lines the engine skips. The review step exists because of this.
+- Values with no pattern and no label, unless they are in terms.txt.
+- An attacker on the machine. The unredacted capture is in process memory, and memory can reach the pagefile or a crash dump.
+- What is visible on your screen while you take the shot.
+
+## Design decisions
+
+- **On-device OCR.** Sending an unredacted root-console screenshot to a cloud OCR API would itself be the leak. Windows ships an offline OCR engine, so nothing leaves the machine.
+- **Solid boxes, never blur or pixelation.** Pixelated text can be reconstructed (the Depix tool does it for mosaicked passwords). A solid fill carries no information.
+- **The original never touches disk.** The full-screen grab and the crop exist only in memory, are never written to temp files or the clipboard, and are dropped when the review closes. Only the redacted copy is exported.
+- **The scan must finish before export.** Copy and Save are disabled while "Scanning..." is shown, so a quick Enter cannot export an unredacted image.
+- **Terms file outside the repo.** Your real account ID and email have to be written somewhere. `%APPDATA%\RedactShot\terms.txt` cannot be committed by accident, and it warns against putting secret keys in it.
+- **Clipboard history opt-out.** The clipboard copy sets `CanIncludeInClipboardHistory` and `CanUploadToCloudClipboard` to 0. If a redaction was missed, the image at least does not persist in Win+V or sync to other devices.
+- **OCR failure is never silent.** If OCR is unavailable or crashes, a red banner says nothing was auto-redacted. You can still draw boxes and export, but you are never told an image is clean when it was not scanned.
+- **Whole-word redaction.** Boxes always cover complete OCR words. Slicing inside a word depends on per-character positions OCR does not report reliably, and a box that is slightly too big is better than half a key.
+- **Several OCR scales.** Each scale makes different mistakes; a line read at 3x can vanish entirely at 2x. On 40 synthetic console renders (Segoe UI, Arial, Tahoma and Verdana at 12 to 16 px, light and dark, 240 planted secrets):
+  - 2x alone missed 12
+  - 2x + 3x missed 6
+  - 2x + 3x + 3.5x missed 3, then 1 after adding the "Public IPv4" label
+  - no false-positive boxes on the harmless text
+
+  Cost is about 0.3 to 0.9 s for a typical region and about 2.2 s for a dense full-screen crop.
+
+  The same check on a fake security-credentials page rendered by headless Edge (100% and 125% scaling, light and dark) covered every planted value: account ID, root email, account name from terms.txt, canonical user ID, MFA ARN, access key ID, secret key, session token and public IP. Headings, buttons, dates, regions, instance IDs and policy names stayed readable. The one over-redaction was the "Public IPv4" label rule, which blacked out the rest of that line.
+- **Specific labels only.** "Secret access key" is a label; "access key" or "password" is not, because those words appear on buttons such as "Create access key".
+- **Global hotkey plus low-level hook.** A registered hotkey is delivered before any app sees the keys, so it beats Edge's own Ctrl+Shift+S web capture. Registering it also serves as the single-instance check. The hook is reinstalled after every capture because Windows silently removes a low-level hook that once responds too slowly.
+- **Per-monitor DPI awareness.** It is set before Tk starts, so screen, window and image coordinates are all physical pixels and the selection matches the crop.
+
+## Limitations and what was skipped
+
+- **No tray icon.** Start and stop it from PowerShell or the Startup shortcut. Worth adding if it should show that it is running.
+- **No sub-word redaction.** A long word containing an account ID is blacked out whole.
+- **English OCR only.** It uses the user-profile OCR language and falls back to en-US; non-English UI text was not tested.
+- **Mixed-DPI multi-monitor is untested.** It was tested on a single 1920x1200 display at 125% scaling. Negative virtual-screen origins are handled in code but not exercised on real hardware.
+- **Known false negatives:**
+  - Lines the OCR engine skips at every scale (one ARN line in the sweep above).
+  - An IP whose dots OCR drops when it has no "Public IPv4" label.
+  - A value in a separate column to the right of its label (a wide gap) with no recognisable pattern; use terms.txt.
+  - Secrets wrapped across lines.
+- **Known false positives:**
+  - Words after a label used inside a sentence, for example "or alias" in "Sign in with your account ID or alias".
+  - Long hashes and ETags, which look like secrets.
+  - Words OCR glues into one 16+ character mixed-case token.
+- **Other OS shortcuts are taken too.** Alt+PrintScreen and Win+PrintScreen also open RedactShot instead of the Windows tools.
+- **The capture overlay and review window are not in the automated tests.** They were checked with an in-process smoke test and a live hotkey check.

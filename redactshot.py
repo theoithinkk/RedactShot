@@ -164,7 +164,15 @@ def _pattern_hits(words):
     for reason, regex, variant, check in PATTERNS:
         for match in regex.finditer(variants[variant]):
             if check is None or check(match.group()):
-                yield (*_words_in(spans, match.start(), match.end()), reason)
+                a, b = _words_in(spans, match.start(), match.end())
+                yield a, b, reason
+                if reason == "ARN":
+                    # ARNs never contain spaces, so words after one in the same cell are an ARN
+                    # that OCR split (seen live: an MFA device name's tail stayed readable).
+                    # A separate box, so it can be turned off on its own.
+                    end = _run_end(words, b, words[b][1][3])
+                    if end > b:
+                        yield b + 1, end, "rest of a split ARN"
     for i, (text, _) in enumerate(words):
         # The whole word must be key-like. Hyphenated resource IDs (i-0abc..., vol-...) are not
         # secrets and are everywhere in console screenshots, so they stay readable.
@@ -216,6 +224,22 @@ def _run_end(words, start, height):
     return end
 
 
+def _run_start(words, end, height):
+    """First index of the run of words that ends at `end` (the mirror of _run_end)."""
+    start = end
+    while start > 0 and _gap(words[start - 1], words[start]) <= 3 * height:
+        start -= 1
+    return start
+
+
+def _is_field_label(words, first, last, height):
+    """A label heads a field ("Account ID", "AWS account ID:"). The same words inside a sentence
+    ("...code from an MFA device. Each user can...") are prose, and what follows is not a value."""
+    starts_field = first - _run_start(words, first, height) <= 2
+    ends_sentence = words[last][0].endswith((".", ",", ";", "?", "!"))
+    return starts_field and not ends_sentence
+
+
 def _label_hits(lines):
     """Values beside a field label: right of it on the same OCR line, else on the line below."""
     for li, words in enumerate(lines):
@@ -228,6 +252,8 @@ def _label_hits(lines):
                 top = min(r[1] for r in rects)
                 height = max(r[3] for r in rects)
                 left, right = min(r[0] for r in rects), max(r[0] + r[2] for r in rects)
+                if not _is_field_label(words, first, last, height):
+                    continue
 
                 if last + 1 < len(words) and _gap(words[last], words[last + 1]) <= 3 * height:
                     yield li, last + 1, _run_end(words, last + 1, height), reason
@@ -281,11 +307,16 @@ def detect(lines, size, terms=()):
     terms: user terms from terms.txt.
     Returns [((x0, y0, x1, y1), reason)] with inclusive pixel corners.
     """
-    hits = []
+    labelled = list(_label_hits(lines))
+    # A value found through its label is secret wherever else it appears in the frame: the
+    # account name under "Account name" also sits in the top-right account menu, unlabelled.
+    found = [" ".join(text for text, _ in lines[li][a:b + 1]) for li, a, b, _ in labelled]
+    found = [value for value in found if len(_norm(value)) >= 4]  # short values match too much
+    hits = list(labelled)
     for li, words in enumerate(lines):
         hits += [(li, a, b, reason) for a, b, reason in _pattern_hits(words)]
         hits += [(li, a, b, "user term") for a, b in _term_hits(words, terms)]
-    hits += _label_hits(lines)
+        hits += [(li, a, b, "same value as a labelled field") for a, b in _term_hits(words, found)]
     return _boxes_for(lines, hits, size)
 
 

@@ -106,6 +106,9 @@ Put identifiers that no pattern can recognise, such as your account ID, root ema
 
   The same check on a fake security-credentials page rendered by headless Edge (100% and 125% scaling, light and dark) covered every planted value: account ID, root email, account name from terms.txt, canonical user ID, MFA ARN, access key ID, secret key, session token and public IP. Headings, buttons, dates, regions, instance IDs and policy names stayed readable. The one over-redaction was the "Public IPv4" label rule, which blacked out the rest of that line.
 - **Specific labels only.** "Secret access key" is a label; "access key" or "password" is not, because those words appear on buttons such as "Create access key".
+- **Labels must look like field labels.** A label counts only near the start of its line or cell and not at the end of a sentence. The first real IAM screenshot blacked out a help sentence because it contained "MFA device."; now prose stays readable.
+- **What a label reveals is redacted everywhere.** A value found under a label (an account name has no pattern) is also blacked out wherever else it appears in the same shot. The first real screenshot caught the account name under "Account name" but left it in the top-right account menu.
+- **Split ARNs are covered to the end of their cell.** ARNs never contain spaces, so words after one in the same cell are an ARN that OCR broke apart. They get their own box, so they can be turned off separately.
 - **Global hotkey plus low-level hook.** A registered hotkey is delivered before any app sees the keys, so it beats Edge's own Ctrl+Shift+S web capture. Registering it also serves as the single-instance check. The hook is reinstalled after every capture because Windows silently removes a low-level hook that once responds too slowly.
 - **Per-monitor DPI awareness.** It is set before Tk starts, so screen, window and image coordinates are all physical pixels and the selection matches the crop.
 
@@ -121,7 +124,8 @@ Put identifiers that no pattern can recognise, such as your account ID, root ema
   - A value in a separate column to the right of its label (a wide gap) with no recognisable pattern; use terms.txt.
   - Secrets wrapped across lines.
 - **Known false positives:**
-  - Words after a label used inside a sentence, for example "or alias" in "Sign in with your account ID or alias".
+  - Words after an ARN in a sentence, up to the next column break (the split-ARN rule).
+  - A label at the start of a line that is really prose ("Account name must be unique...").
   - Long hashes and ETags, which look like secrets.
   - Words OCR glues into one 16+ character mixed-case token.
 - **Other OS shortcuts are taken too.** Alt+PrintScreen and Win+PrintScreen also open RedactShot instead of the Windows tools.

@@ -82,6 +82,12 @@ def test_arn():
     assert_hidden("ARN arn:aws:s3:::my-bucket/logs/2026", ["arn:aws:s3:::my-bucket/logs/2026"])
     assert_hidden("arn:aws-us-gov:iam::aws:policy/ReadOnlyAccess")
     assert_hidden("am:aws:iam::aws:policy/ReadOnlyAccess")  # OCR read rn as m
+    # Seen live: OCR split an MFA ARN and the device name's tail stayed readable.
+    assert_hidden("arn:aws:iam:: 123456789012:mfa/theo- main")
+    assert_hidden("arn:aws:iam::123456789012:mfa/theo main")  # underscore dropped by OCR
+    # The cell ends at a column break; the next column stays readable.
+    cell = line("arn:aws:iam::123456789012:mfa/theo main") + [("Applicable", (900, 10, 80, 14))]
+    assert covered_words([cell]) == [text for text, _ in cell[:-1]], covered_words([cell])
 
 
 def test_email():
@@ -143,6 +149,23 @@ def test_label_below():
     assert covered_words([line("Account name", y=10), line("first", y=30), line("second", y=36)]) == ["first"]
     # Generic labels are not labels: a button followed by text stays readable.
     assert covered_words([line("Create access key", y=10), line("Your keys", y=30)]) == []
+    assert covered_words([line("AWS account ID", y=10), line("plain value", y=32)]) == ["plain", "value"]
+
+
+def test_label_words_in_prose_are_not_labels():
+    # Seen live: this IAM help sentence was blacked out because it contains "MFA device."
+    assert_clean("Use MFA to increase the security of your AWS environment. Signing in with MFA requires "
+                 "an authentication code from an MFA device. Each user can have a maximum of 8 MFA devices",
+                 "Sign in with your account ID or alias", "MFA device. Each user can have up to 8")
+    wrapped = [line("an authentication code from an MFA device", y=10), line("Each user can have", y=30)]
+    assert covered_words(wrapped) == [], covered_words(wrapped)
+
+
+def test_labelled_value_redacted_everywhere():
+    # Seen live: the account name was caught under "Account name" but not in the account menu.
+    lines = [line("acme-docs-lab root", x=1200, y=5), line("Account name", y=100), line("acme-docs-lab", y=122)]
+    assert covered_words(lines) == ["acme-docs-lab", "acme-docs-lab"], covered_words(lines)
+    assert covered_words([line("acme-docs-lab", y=5)]) == []  # no label in the frame, nothing to learn
 
 
 def test_user_terms():

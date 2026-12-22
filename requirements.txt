@@ -10,3 +10,5 @@ winrt-Windows.Globalization
 winrt-Windows.Graphics.Imaging
 winrt-Windows.Media.Ocr
 winrt-Windows.Storage.Streams
+# QR code decoder, runs on the device and has no dependencies of its own
+zxing-cpp>=3.2

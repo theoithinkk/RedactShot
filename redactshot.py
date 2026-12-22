@@ -21,15 +21,17 @@ import sys
 import threading
 import time
 import tkinter as tk
+import unicodedata
 from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from tkinter import colorchooser, filedialog
+from urllib.parse import unquote
 
 import pywintypes
 import win32clipboard
-from PIL import Image, ImageColor, ImageDraw, ImageEnhance, ImageGrab, ImageTk
+from PIL import Image, ImageColor, ImageDraw, ImageEnhance, ImageGrab, ImageOps, ImageTk
 
 APP_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "RedactShot"
 TERMS_FILE = APP_DIR / "terms.txt"
@@ -64,6 +66,10 @@ _LABEL_RES = [(label, re.compile(r"\b" + r"\s+".join(label.split()) + r"\b", re.
 _KEY_CASE = str.maketrans(string.ascii_lowercase + "|", string.ascii_uppercase + "I")
 # Letters OCR confuses with digits; only applied inside runs that are mostly digits.
 _DIGIT_LOOKALIKES = str.maketrans("OoIl|SB", "0011158")
+# Slashed zeros (monospace and console fonts) come out of OCR as these; always a zero on screen.
+# A global swap, so a real Danish or Norwegian letter O-slash also becomes 0; restrict it to
+# digit runs if that ever matters.
+_SLASHED_ZERO = str.maketrans("\u00d8\u00f8\u2205\u2300", "0000")
 
 _SEP = r"(?:\s?[-\u2010-\u2015]\s?|\s)?"  # 4-4-4 grouping: hyphen (OCR may space it) or space
 _PHONE_RE = re.compile(
@@ -97,8 +103,10 @@ PATTERNS = (
                 r"[A-Z0-9]{12,20}(?![A-Z0-9])"),  # 16 after the prefix; OCR can add or drop some
      "upper", None),
     ("AWS account ID", re.compile(rf"(?<!\d)\d{{4}}{_SEP}\d{{4}}{_SEP}\d{{4}}(?!\d)"), "digits", None),
-    # OCR sometimes reads "rn" as "m", hence "am:aws". The ARN runs until the colons stop.
-    ("ARN", re.compile(r"(?i)\b(?:arn|am)\s?:\s?aws[\w-]*(?:\s?:\s?[^\s:]*)*"), "raw", None),
+    # OCR sometimes reads "rn" as "m", hence "am:aws", or drops "aws:iam" and leaves the colons and
+    # the account ID. The ARN runs until the colons stop.
+    ("ARN", re.compile(r"(?i)\b(?:arn|am)\s?:\s?(?:aws[\w-]*|(?=[\s:]*\d{12}))(?:\s?:\s?[^\s:]*)*"),
+     "raw", None),
     ("email address", re.compile(r"[\w.+%-]+\s?@\s?[\w-]+(?:\s?\.[\w-]+)*"), "raw", None),
     ("public IP address", re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\d)"), "raw", _is_public_ip),
     ("phone number", _PHONE_RE, "raw", _phone_length_ok),
@@ -346,6 +354,160 @@ def merge_boxes(boxes):
     return out
 
 
+# ---- QR codes
+# A code is a (payload, (x, y, w, h)) word, like OCR text. The payload is untrusted: it is only ever
+# shown as text, never opened, and never logged.
+
+# Named secrets: ?token=..., "password": "...". Unlike on a page, there are no buttons to confuse these with.
+_NAMED_SECRET_RE = re.compile(
+    r"(?i)(?:token|secret|passw(?:or)?d|pwd|passcode|(?:api|access|private)[-_ ]?key|signature|credential"
+    r"|session[-_]?id|(?<![a-z])(?:sig|auth|otp))s?[\"']?\s*[=:]\s*[\"']?[^\s\"'&;,]")
+_WIFI_PASSWORD_RE = re.compile(r"(?i)WIFI:(?:.*;)?P:[^;]")
+_URL_BEFORE_QUERY_RE = re.compile(r"\w+://[^\s?#]*")
+
+
+def clean_payload(text):
+    """One line of visible text. Bidi overrides and zero-width characters could make a link look like
+    a different one, so they are removed; line breaks and other control characters become spaces."""
+    kinds = ((char, unicodedata.category(char)) for char in text)
+    return " ".join("".join(" " if kind == "Cc" else char for char, kind in kinds
+                            if kind == "Cc" or kind[0] != "C").split())
+
+
+def qr_reasons(payload, terms=()):
+    """Why a cleaned payload must be hidden; empty for an ordinary link."""
+    reasons = set()
+    # Twice, because a link carried inside another link is encoded twice.
+    for text in {payload, clean_payload(unquote(unquote(payload)))}:
+        if "otpauth" in text.lower():
+            reasons.add("MFA seed")
+        if _WIFI_PASSWORD_RE.search(text):
+            reasons.add("Wi-Fi password")
+        if _NAMED_SECRET_RE.search(text):
+            reasons.add("password or token")
+        words = [(word, (i, 0, 1, 1)) for i, word in enumerate(text.split())]
+        for _, reason in detect([words], (len(words) + 1, 2), terms):
+            reasons.update(reason.split(", "))
+        if _term_hits([(part, None) for part in re.split(r"[\W_]+", text)], terms):
+            reasons.add("user term")
+        # Random-looking values, but not in a link's path: a form or document link has a long ID there.
+        for token in re.findall(r"[A-Za-z0-9]{16,}", _URL_BEFORE_QUERY_RE.sub(" ", text)):
+            if _looks_like_secret(token) and not re.fullmatch(r"[A-Za-z]+\d{4}", token):  # autumnfestival2026
+                reasons.add("secret key or token")
+    return reasons
+
+
+def detect_qr(codes, size, terms=()):
+    """A box over the whole code for every payload that must be hidden, in the format of detect()."""
+    boxes = []
+    for code in codes:
+        reasons = qr_reasons(code[0], terms)
+        if reasons:
+            boxes += _boxes_for([[code]], [(0, 0, 0, f"{reason} in QR code") for reason in reasons], size)
+    return boxes
+
+
+def add_qr_lines(lines, codes):
+    """Lines for the Text view with each code's payload as its own line, instead of the stray
+    characters OCR reads in its squares."""
+    def in_code(rect):
+        cx, cy = rect[0] + rect[2] / 2, rect[1] + rect[3] / 2
+        return any(x <= cx <= x + w and y <= cy <= y + h for _, (x, y, w, h) in codes)
+    kept = ([word for word in words if not in_code(word[1])] for words in lines)
+    return [words for words in kept if words] + [[code] for code in codes]
+
+
+# ---- repairing OCR output before the rules see it
+
+def _join_row(a, b):
+    """Lines a and b as one line if they are pieces of the same row, else None."""
+    (_, (_, y_a, _, h_a)), (_, (_, y_b, _, h_b)) = a[0], b[0]
+    if abs(y_a - y_b) > 2 * max(h_a, h_b):
+        return None  # nowhere near; this quick test keeps a full-screen crop fast
+    height = max(r[3] for _, r in a + b)
+    mid_a, mid_b = (min(r[1] for _, r in ws) + max(r[1] + r[3] for _, r in ws) for ws in (a, b))
+    if abs(mid_a - mid_b) > height:  # sums of top and bottom, so this is half a height
+        return None
+    row = sorted([(word, 0) for word in a] + [(word, 1) for word in b], key=lambda item: item[0][1][0])
+    seams = [_gap(p, q) for (p, from_p), (q, from_q) in zip(row, row[1:]) if from_p != from_q]
+    # Not on top of each other, and close enough that this is not the next column.
+    return [word for word, _ in row] if min(seams) > -0.3 * height and min(seams) <= height else None
+
+
+def join_rows(lines):
+    """Undo the engine's false breaks: one row returned as several lines, one word as several words.
+
+    In a dense table it can return "3251-7158" and "1414-" as separate lines, and no rule matches half
+    an account ID.
+    """
+    rows = []
+    for words in filter(None, lines):
+        at = len(rows)
+        for i in range(len(rows) - 1, -1, -1):
+            joined = _join_row(rows[i], words)
+            if joined:
+                words, at = joined, i
+                del rows[i]
+        rows.insert(at, words)  # where its first piece was, to keep the engine's reading order
+    out = []
+    for words in rows:
+        char_w = sum(r[2] for _, r in words) / max(1, sum(len(text) for text, _ in words))
+        glued = words[:1]
+        for word in words[1:]:
+            # Real spaces measured 0.34 of a character or wider in every font tested.
+            if _gap(glued[-1], word) < 0.3 * char_w:
+                (text, (x, y, w, h)), (more, (x2, y2, w2, h2)) = glued[-1], word
+                top, bottom = min(y, y2), max(y + h, y2 + h2)
+                glued[-1] = (text + more, (x, top, max(x + w, x2 + w2) - x, bottom - top))
+            else:
+                glued.append(word)
+        out.append(glued)
+    return out
+
+
+def fill_gaps(lines, others, size):
+    """Add words that other OCR runs read where this run read nothing."""
+    out = list(lines)
+    taken = Image.new("1", size)
+    draw = ImageDraw.Draw(taken)
+    for words in lines:
+        for _, (x, y, w, h) in words:
+            draw.rectangle((x, y, x + w, y + h), fill=1)
+    for other in others:
+        for words in other:
+            new = []
+            for text, (x, y, w, h) in words:  # the middle half of the height: rows sit close together
+                middle = (int(x), int(y + h / 4), int(x + w) + 1, int(y + 3 * h / 4) + 1)
+                if not taken.crop(middle).getbbox():
+                    new.append((text, (x, y, w, h)))
+            if new:
+                for _, (x, y, w, h) in new:
+                    draw.rectangle((x, y, x + w, y + h), fill=1)
+                top = new[0][1][1]
+                below = (i for i, ws in enumerate(out) if ws[0][1][1] > top)
+                out.insert(next(below, len(out)), new)
+    return join_rows(out)
+
+
+def ocr_text(lines, rects):
+    """The OCR text, one line per OCR line, with every word under a redaction box replaced.
+
+    A run of hidden words becomes one '[redacted]', so the text does not leak their count or length.
+    """
+    out = []
+    for words in lines:
+        parts = []
+        for text, (x, y, w, h) in words:
+            cx, cy = x + w / 2, y + h / 2
+            if any(r[0] <= cx <= r[2] and r[1] <= cy <= r[3] for r in rects):
+                if parts[-1:] != ["[redacted]"]:
+                    parts.append("[redacted]")
+            else:
+                parts.append(text)
+        out.append(" ".join(parts))
+    return "\n".join(out)
+
+
 # --------------------------------------------------------------------------- OCR
 # Windows.Media.Ocr runs on the device. A cloud OCR API would mean uploading an unredacted
 # root-console screenshot to a third party, which is the leak this tool exists to prevent.
@@ -361,32 +523,40 @@ def _ocr_engine():
     return engine, OcrEngine.max_image_dimension
 
 
-OCR_SCALES = (2.0, 3.0, 3.5)
+# (upscale factor, resampling filter). The filter changes what the engine trips over as much as the
+# scale does, so mixing the two filters gives more independent readings at no extra cost.
+OCR_PASSES = ((1.5, Image.LANCZOS), (2.0, Image.BILINEAR), (3.0, Image.LANCZOS), (3.5, Image.BILINEAR))
+SMALL, MARGIN = 100, 12  # pixels: crops with a side under SMALL get MARGIN pixels of background around them
 
 
-def ocr_scales(size, max_dim):
-    """Upscale factors to OCR at, capped so the image stays within the engine's size limit.
+def ocr_passes(size, max_dim):
+    """The passes to run, with factors capped so the image stays within the engine's size limit.
 
-    Small UI text reads far better enlarged, and each scale makes different mistakes (a line
-    read at 3x can be skipped entirely at 2x), so every scale runs and detections are combined.
-    On 40 synthetic console renders, 2x alone missed 12 of 240 planted secrets, 2x+3x missed 6,
-    and 2x+3x+3.5x missed 3, for about 45% more scan time.
+    Small UI text reads far better enlarged, and each pass makes different mistakes (a line read
+    at 3x can be skipped entirely at 2x), so every pass runs and detections are combined.
     """
     cap = max_dim / max(size)
-    return sorted({min(scale, cap) for scale in OCR_SCALES})
+    return sorted({(min(scale, cap), resample) for scale, resample in OCR_PASSES})
 
 
-async def _recognize(engine, img, scale):
+async def _recognize(engine, img, scale, resample=Image.LANCZOS):
     from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
     from winrt.windows.storage.streams import DataWriter
-    big = img.resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))), Image.LANCZOS)
+    margin = MARGIN if min(img.size) < SMALL else 0
+    if margin:
+        # The engine reads little or nothing in an image a line or two high (a crop drawn tightly
+        # around one key). Larger crops gain nothing from a margin.
+        rgb = img.convert("RGB")
+        background = max(rgb.getcolors(rgb.width * rgb.height))[1]
+        img = ImageOps.expand(rgb, margin, background)
+    big = img.resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))), resample)
     writer = DataWriter()
     writer.write_bytes(big.convert("RGBA").tobytes("raw", "BGRA"))
     bitmap = SoftwareBitmap.create_copy_from_buffer(
         writer.detach_buffer(), BitmapPixelFormat.BGRA8, big.width, big.height)
     result = await engine.recognize_async(bitmap)
     sx, sy = img.width / big.width, img.height / big.height
-    return [[(w.text, (w.bounding_rect.x * sx, w.bounding_rect.y * sy,
+    return [[(w.text.translate(_SLASHED_ZERO), (w.bounding_rect.x * sx - margin, w.bounding_rect.y * sy - margin,
                        w.bounding_rect.width * sx, w.bounding_rect.height * sy))
              for w in line.words]
             for line in result.lines]
@@ -398,15 +568,70 @@ def ocr_lines(img, scale=2.0):
     return asyncio.run(_recognize(engine, img, scale))
 
 
-def scan(img, terms=()):
-    """OCR at every scale and detect; returns (merged boxes, [(scale, seconds)])."""
+def read_qr_codes(img):
+    """Every QR code in the image as (cleaned payload, (x, y, w, h))."""
+    try:
+        import zxingcpp
+        codes = []
+        for code in zxingcpp.read_barcodes(img.convert("RGB"), formats=zxingcpp.BarcodeFormat.QRCode,
+                                           text_mode=zxingcpp.TextMode.Plain):
+            corners = (code.position.top_left, code.position.top_right,
+                       code.position.bottom_right, code.position.bottom_left)
+            xs, ys = [c.x for c in corners], [c.y for c in corners]
+            codes.append((clean_payload(code.text), (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))))
+        return codes
+    except Exception as exc:  # text redaction must still run; only the error type, never the content
+        log.error("QR decoding failed: %s", type(exc).__name__)
+        return []
+
+
+def cover_word(grey, rect):
+    """Widen a detected box to the right end of the printed word it sits on.
+
+    The engine sometimes reads only the start of a value: "arn:aws:iam." with the account ID after it
+    left out in every pass. The pixels still show the word going on, so follow them to the next gap.
+    Only to the right: in small fonts a box growing left can jump the space and cover the label.
+    """
+    x0, y0, x1, y1 = rect
+    top, bottom = max(0, y0 + PAD - 1), min(grey.height, y1 - PAD + 2)  # one row past the letters, so a
+    height = max(1, bottom - top - 2)  # tall stroke does not look like a blank column
+    start = last = x1 - PAD
+    for x in range(start + 1, min(grey.width, start + 30 * height)):
+        low, high = grey.crop((x, top, x + 1, bottom)).getextrema()
+        if high - low > 24:  # a column with ink in it
+            last = x
+        elif x - last > 0.3 * height:  # wider than a gap between letters
+            break
+    else:
+        if start + 30 * height < grey.width:
+            return rect  # no gap anywhere: a busy background or a ruled line, not a word
+    return x0, y0, min(grey.width - 1, max(x1, last + PAD)), y1
+
+
+async def _recognize_all(img):
     engine, max_dim = _ocr_engine()
-    boxes, timings = [], []
-    for scale in ocr_scales(img.size, max_dim):
-        start = time.perf_counter()
-        boxes += detect(asyncio.run(_recognize(engine, img, scale)), img.size, terms)
-        timings.append((scale, time.perf_counter() - start))
-    return merge_boxes(boxes), timings
+    passes = ocr_passes(img.size, max_dim)
+    # At the same time, which is about a third faster. An engine refuses to run two images at once,
+    # so each pass gets its own.
+    engines = [engine] + [_ocr_engine()[0] for _ in passes[1:]]
+    return await asyncio.gather(*(_recognize(e, img, *p) for e, p in zip(engines, passes)))
+
+
+def scan(img, terms=()):
+    """OCR in every pass, read QR codes, and detect; returns (merged boxes, seconds, lines).
+
+    lines, for the Text view, is the OCR run that read the most characters, with its gaps filled from
+    the others, plus one line per QR code.
+    """
+    start = time.perf_counter()
+    runs = [join_rows(lines) for lines in asyncio.run(_recognize_all(img))]
+    runs = [fill_gaps(run, runs[:i] + runs[i + 1:], img.size) for i, run in enumerate(runs)]
+    grey = img.convert("L")
+    boxes = [(cover_word(grey, rect), reason) for lines in runs for rect, reason in detect(lines, img.size, terms)]
+    best = max(runs, key=lambda lines: sum(len(text) for words in lines for text, _ in words))
+    codes = read_qr_codes(img)
+    boxes += detect_qr(codes, img.size, terms)
+    return merge_boxes(boxes), time.perf_counter() - start, add_qr_lines(best, codes)
 
 
 # --------------------------------------------------------------------------- export
@@ -466,7 +691,15 @@ def copy_to_clipboard(img):
     sync, so a missed redaction does not linger in Win+V or reach other devices."""
     buffer = io.BytesIO()
     img.convert("RGB").save(buffer, "BMP")
-    dib = buffer.getvalue()[14:]  # CF_DIB is a BMP file without its 14-byte file header
+    _set_clipboard(win32clipboard.CF_DIB, buffer.getvalue()[14:])  # CF_DIB = BMP minus its 14-byte header
+
+
+def copy_text_to_clipboard(text):
+    """Same as copy_to_clipboard, for text: kept out of clipboard history and cloud sync."""
+    _set_clipboard(win32clipboard.CF_UNICODETEXT, text)
+
+
+def _set_clipboard(fmt, data):
     for _ in range(20):
         try:
             win32clipboard.OpenClipboard()
@@ -477,7 +710,7 @@ def copy_to_clipboard(img):
         raise RuntimeError("the clipboard is busy")
     try:
         win32clipboard.EmptyClipboard()
-        win32clipboard.SetClipboardData(win32clipboard.CF_DIB, dib)
+        win32clipboard.SetClipboardData(fmt, data)
         off = struct.pack("<I", 0)
         for name in ("CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"):
             win32clipboard.SetClipboardData(win32clipboard.RegisterClipboardFormat(name), off)
@@ -779,6 +1012,7 @@ class ReviewWindow:
     def __init__(self, root, crop, settings, on_close):
         self.crop, self.settings, self.on_close = crop, settings, on_close
         self.boxes, self.ready, self.start, self.dragging, self.picking = [], False, None, False, False
+        self.lines, self.text_win = [], None
         self.fill = settings.get("fill", "black")
         self.hint, self.count_text = "Scanning...", ""
         self.win = tk.Toplevel(root, bg=BG)
@@ -809,17 +1043,19 @@ class ReviewWindow:
         self.copy_button = FlatButton(bar, "Copy", self.copy, primary=True)
         self.save_button = FlatButton(bar, "Save", self.save)
         self.save_as_button = FlatButton(bar, "Save as...", self.save_as)
+        self.text_button = FlatButton(bar, "Text", self.show_text)
         self.clear_button = FlatButton(bar, "Clear all", self.toggle_all)
         self.fill_button = FlatButton(bar, "Fill", self.fill_menu)
-        for button in (self.copy_button, self.save_button, self.save_as_button, self.clear_button,
-                       self.fill_button):
+        for button in (self.copy_button, self.save_button, self.save_as_button, self.text_button,
+                       self.clear_button, self.fill_button):
             button.pack(side="right", padx=(6, 0))
         self.fill_button.configure(padx=12)
         self.swatch = tk.Frame(bar, width=12, height=12, highlightthickness=1, highlightbackground=DIM,
                                cursor="hand2")
         self.swatch.pack(side="right", before=self.fill_button, padx=(6, 0))
         self.swatch.bind("<ButtonRelease-1>", lambda _e: self.fill_menu())
-        self.export_buttons = (self.copy_button, self.save_button, self.save_as_button, self.clear_button)
+        self.export_buttons = (self.copy_button, self.save_button, self.save_as_button, self.text_button,
+                               self.clear_button)
         for button in self.export_buttons:
             button.set_enabled(False)
 
@@ -839,15 +1075,15 @@ class ReviewWindow:
         self.win.geometry(f"+{max(0, x)}+{max(0, y)}")
         bring_to_front(self.win)
 
-    def scan_done(self, found, timings, failed):
+    def scan_done(self, found, seconds, lines, failed):
         if failed:
             self.banner.pack(before=self.canvas, fill="x")
         self.boxes += [Box(rect, reason) for rect, reason in found]
+        self.lines = lines
         self.ready = True
         for button in self.export_buttons:
             button.set_enabled(True)
-        took = sum(seconds for _, seconds in timings)
-        self.hint = self.HINT + (f"  -  scanned in {took:.1f} s" if timings else "")
+        self.hint = self.HINT + (f"  -  scanned in {seconds:.1f} s" if seconds else "")
         self.redraw()
 
     # ---- drawing and editing
@@ -870,6 +1106,8 @@ class ReviewWindow:
         off = len(self.boxes) - on
         self.count_text = f"{on} redacted" + (f", {off} off" if off else "")
         self.status.configure(text=self._status_text())
+        if self.text_win:
+            self._fill_text()
 
     def _status_text(self):
         if self.picking:
@@ -925,6 +1163,60 @@ class ReviewWindow:
         for box in self.boxes:
             box.on = turn_on
         self.redraw()
+
+    # ---- text view
+    def show_text(self):
+        """Open the OCR text of the whole shot, with the same words hidden as in the image."""
+        if not self.ready:
+            return
+        if self.text_win:
+            bring_to_front(self.text_win)
+            return
+        self.text_win = tk.Toplevel(self.win, bg=BG)
+        self.text_win.title("RedactShot - Text")
+        self.text_win.transient(self.win)  # stays above the review window, which is also topmost
+        self.text_win.attributes("-topmost", True)
+        self.text_win.protocol("WM_DELETE_WINDOW", self.close_text)
+        self.text_win.bind("<Escape>", lambda _e: self.close_text())
+        dark_title_bar(self.text_win)
+        self.text = tk.Text(self.text_win, width=80, height=24, wrap="word", bg=BG, fg=FG,
+                            insertbackground=FG, selectbackground=ACCENT, relief="flat",
+                            font=("Consolas", 10), padx=12, pady=12)
+        self.text.pack(fill="both", expand=True)
+        # Copies go through our clipboard writer, so they also stay out of Win+V history.
+        self.text.bind("<<Copy>>", lambda _e: self.copy_text(selection=True) or "break")
+        bar = tk.Frame(self.text_win, bg=BG)
+        bar.pack(fill="x", padx=12, pady=10)
+        self.text_status = tk.Label(bar, bg=BG, fg=DIM, font=FONT, anchor="w",
+                                    text="Select text and press Ctrl+C, or copy it all")
+        self.text_status.pack(side="left", fill="x", expand=True)
+        FlatButton(bar, "Copy all", self.copy_text, primary=True).pack(side="right")
+        self._fill_text()
+        bring_to_front(self.text_win)
+
+    def _fill_text(self):
+        text = ocr_text(self.lines, [b.rect for b in self.boxes if b.on]) or "No text found."
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", text)
+        self.text.configure(state="disabled")  # read-only, but still selectable
+
+    def copy_text(self, selection=False):
+        try:
+            text = self.text.get("sel.first", "sel.last") if selection else self.text.get("1.0", "end-1c")
+        except tk.TclError:
+            return  # Ctrl+C with nothing selected
+        try:
+            copy_text_to_clipboard(text)
+            self.text_status.configure(text="Copied")
+        except Exception:
+            log.exception("text copy failed")
+            self.text_status.configure(text=f"Copy failed. Details: {ERROR_LOG}")
+
+    def close_text(self):
+        if self.text_win:
+            self.text_win.destroy()
+            self.text_win = None
 
     # ---- fill colour
     def fill_menu(self):
@@ -1001,9 +1293,10 @@ class ReviewWindow:
             self.close()
 
     def close(self):
+        self.close_text()
         self.win.destroy()
-        self.crop = self.photo = None  # drop the unredacted pixels
-        self.boxes = []
+        self.crop = self.photo = None  # drop the unredacted pixels and text
+        self.boxes, self.lines = [], []
         self.on_close()
 
 
@@ -1060,11 +1353,11 @@ class App:
 
     def scan_worker(self, session, crop, terms):
         try:
-            boxes, timings = scan(crop, terms)
-            self.events.put(("scanned", session, boxes, timings, False))
+            boxes, seconds, lines = scan(crop, terms)
+            self.events.put(("scanned", session, boxes, seconds, lines, False))
         except Exception:
             log.exception("OCR failed")
-            self.events.put(("scanned", session, [], [], True))  # fail closed: banner, manual boxes
+            self.events.put(("scanned", session, [], 0, [], True))  # fail closed: banner, manual boxes
 
     def done(self):
         self.review = None

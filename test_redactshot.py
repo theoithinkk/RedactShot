@@ -4,6 +4,7 @@ The detection tests feed hand-built OCR lines to detect(). The end-to-end tests 
 AWS console screens with PIL, run the real Windows OCR, and check that every fake secret is
 fully covered and unreadable after export. All values here are fake or AWS documentation examples.
 """
+import logging
 import re
 import struct
 import sys
@@ -13,7 +14,8 @@ import traceback
 from pathlib import Path
 
 import win32clipboard
-from PIL import Image, ImageDraw, ImageFont
+import zxingcpp
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 import redactshot as rs
 
@@ -85,6 +87,8 @@ def test_arn():
     # Seen live: OCR split an MFA ARN and the device name's tail stayed readable.
     assert_hidden("arn:aws:iam:: 123456789012:mfa/theo- main")
     assert_hidden("arn:aws:iam::123456789012:mfa/theo main")  # underscore dropped by OCR
+    assert_hidden("arn : :123456789012 :role/Admin")  # OCR dropped "aws:iam"
+    assert_clean("Learn: 12 lessons", "arn: see the glossary")
     # The cell ends at a column break; the next column stays readable.
     cell = line("arn:aws:iam::123456789012:mfa/theo main") + [("Applicable", (900, 10, 80, 14))]
     assert covered_words([cell]) == [text for text, _ in cell[:-1]], covered_words([cell])
@@ -192,10 +196,42 @@ def test_merge_boxes():
                       ((300, 10, 400, 30), "email address")], merged
 
 
-def test_ocr_scales():
-    assert rs.ocr_scales((1920, 1080), 10000) == [2.0, 3.0, 3.5]
-    assert rs.ocr_scales((4000, 1000), 10000) == [2.0, 2.5]
-    assert rs.ocr_scales((12000, 1000), 10000) == [10000 / 12000]
+def test_ocr_text():
+    lines = [line("Account ID 1234 5678 9012 Region us-east-1"), line("Status Active", y=40)]
+    secret = (8 * 11 + 10, 0, 8 * 25 + 10, 30)  # covers "1234 5678 9012"
+    assert rs.ocr_text(lines, [secret]) == "Account ID [redacted] Region us-east-1\nStatus Active"
+    assert rs.ocr_text(lines, []) == "Account ID 1234 5678 9012 Region us-east-1\nStatus Active"
+    assert rs.ocr_text([], [secret]) == ""
+
+
+def test_ocr_passes():
+    def scales(size):
+        return [scale for scale, _ in rs.ocr_passes(size, 10000)]
+    assert scales((1920, 1080)) == [1.5, 2.0, 3.0, 3.5]
+    assert scales((4000, 1000)) == [1.5, 2.0, 2.5, 2.5]  # capped, but still two different filters
+    assert set(scales((12000, 1000))) == {10000 / 12000}
+
+
+def test_join_rows():
+    # As the engine returned it from a dense table: one account ID as two lines, last half first.
+    split = [line("Status Active", y=60), line("3251-7158", x=50), line("1414-", x=10)]
+    assert covered_words(split) == []
+    joined = rs.join_rows(split)
+    assert [[text for text, _ in words] for words in joined] == [["Status", "Active"], ["1414-3251-7158"]], joined
+    assert covered_words(joined) == ["1414-3251-7158"]
+    # The next column and the next row stay separate, and real spaces stay spaces.
+    apart = [line("Access key ID"), line("Created on", x=400), line("AKIA", y=30)]
+    assert rs.join_rows(apart) == apart
+
+
+def test_fill_gaps():
+    first = [line("Access key ID"), line("Created 2026-11-25", y=40)]
+    second = [line("Access key ID AKIAIOSFODNN7EXAMPLE"), line("Region us-east-1", y=25)]
+    filled = rs.fill_gaps(first, [second], SIZE)
+    assert rs.ocr_text(filled, []) == "Access key ID AKIAIOSFODNN7EXAMPLE\nRegion us-east-1\nCreated 2026-11-25"
+    # Without the missing value, the label rule blacked out the harmless line below it.
+    assert covered_words(filled) == ["AKIAIOSFODNN7EXAMPLE"], covered_words(filled)
+    assert first == [line("Access key ID"), line("Created 2026-11-25", y=40)]  # the run itself is unchanged
 
 
 def test_terms_file_template():
@@ -289,7 +325,7 @@ FORBIDDEN = ["osfodnn7", "k7mdeng", "bpxrfi", "examplekey", "123456789012", "roo
 
 def readable_text(img):
     """Everything OCR can read in an image, at 1x and every scan scale, normalised."""
-    lines = [ln for scale in (1.0, *rs.OCR_SCALES) for ln in rs.ocr_lines(img, scale)]
+    lines = [ln for scale in (1.0, *(scale for scale, _ in rs.OCR_PASSES)) for ln in rs.ocr_lines(img, scale)]
     return lines, " ".join(rs._norm(" ".join(t for t, _ in ln)) + "|" for ln in lines)
 
 
@@ -299,9 +335,12 @@ def test_end_to_end_with_real_ocr():
     for theme, font_file, size in variants:
         name = f"{'light' if theme is LIGHT else 'dark'} {font_file} {size}px"
         img, secrets, harmless = console_screen(theme, font_file, size)
-        boxes, timings = rs.scan(img)
-        print(f"    {name}: {len(boxes)} boxes, OCR+detect "
-              + ", ".join(f"{s:g}x {t * 1000:.0f} ms" for s, t in timings))
+        boxes, seconds, lines = rs.scan(img)
+        shown = rs.ocr_text(lines, [rect for rect, _ in boxes])
+        leaked = [secret for secret in FORBIDDEN if secret in rs._norm(shown)]
+        assert not leaked, f"{name}: Text view shows {leaked}"  # it hides what the image hides
+        assert "[redacted]" in shown and "credentials" in shown, shown[:200]
+        print(f"    {name}: {len(boxes)} boxes, scanned in {seconds:.2f} s")
 
         mask = Image.new("L", img.size, 0)
         mask_draw = ImageDraw.Draw(mask)
@@ -325,6 +364,186 @@ def test_end_to_end_with_real_ocr():
                 f"{name}: 12-digit run readable"
         missing = [w for w in harmless if rs._norm(w) not in text]
         assert len(missing) <= 1, f"{name}: harmless text over-redacted: {missing}"
+
+
+def test_slashed_zero_read_as_zero():
+    # OCR returns a slashed zero as the letter O-slash; with no label nearby, only the
+    # account-ID rule can catch this, and it needs real digits.
+    font = ImageFont.truetype(r"C:\Windows\Fonts\segoeui.ttf", 15)
+    img = Image.new("RGB", (520, 40), "white")
+    draw = ImageDraw.Draw(img)
+    value = "123\u00d8-456\u00d8-789\u00d8"
+    draw.text((10, 10), "Billing " + value, fill="black", font=font)
+    bbox = draw.textbbox((10 + draw.textlength("Billing ", font=font), 10), value, font=font)
+    boxes, _, lines = rs.scan(img)
+    text = rs.ocr_text(lines, [])
+    assert "\u00d8" not in text and "1230" in text, ascii(text)
+    assert any(r[0] <= bbox[0] and r[2] >= bbox[2] and "account ID" in reason for r, reason in boxes), boxes
+
+
+def text_image(text, size, crop=None, font_file="segoeui.ttf"):
+    """One line of dark text on white; crop keeps only that many pixels around it."""
+    font = ImageFont.truetype(rf"C:\Windows\Fonts\{font_file}", size)
+    img = Image.new("RGB", (700, 200), "white")
+    ImageDraw.Draw(img).text((20, 90), text, fill="black", font=font)
+    if crop is None:
+        return img
+    x0, y0, x1, y1 = ImageOps.invert(img.convert("L")).getbbox()
+    return img.crop((x0 - crop, y0 - crop, x1 + crop, y1 + crop))
+
+
+def test_tight_single_line_crops():
+    # The engine read nothing, or fragments, in crops a line high, so the value stayed visible.
+    for text in ("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "1234-5678-9012", "AKIAIOSFODNN7EXAMPLE"):
+        for size, crop in ((12, 0), (14, 2), (16, 5)):
+            img = text_image(text, size, crop)
+            boxes, _, lines = rs.scan(img)
+            covered = [(r[0] <= crop and r[1] <= crop and r[2] >= img.width - 1 - crop
+                        and r[3] >= img.height - 1 - crop) for r, _ in boxes]
+            assert any(covered), (text, size, crop, img.size, boxes, lines)
+
+
+def test_cover_word():
+    img = Image.new("L", (1000, 40), 255)
+    draw = ImageDraw.Draw(img)
+    for x in [*range(20, 200, 4), *range(210, 300, 4)]:  # two "words" of strokes with a 10-pixel gap
+        draw.line((x, 12, x, 24), fill=0)
+    assert rs.cover_word(img, (17, 9, 60, 27)) == (17, 9, 196 + rs.PAD, 27)  # to the end of the first word
+    assert rs.cover_word(img, (207, 9, 301, 27)) == (207, 9, 301, 27)  # already whole
+    draw.line((0, 18, 999, 18), fill=0)  # a ruled line has no gap to stop at, so nothing is widened
+    assert rs.cover_word(img, (500, 9, 560, 27)) == (500, 9, 560, 27)
+
+
+def test_value_the_engine_stops_reading_is_covered():
+    # In every pass the engine returns only "arn:aws:iam." for most of these rows.
+    font = ImageFont.truetype(r"C:\Windows\Fonts\segoeui.ttf", 13)
+    img = Image.new("RGB", (900, 420), "white")
+    draw = ImageDraw.Draw(img)
+    rects = []
+    for i in range(12):
+        value = f"arn:aws:iam::{111122223333 + 11111 * i}:role/Admin"
+        y = 20 + 24.7 * i
+        draw.text((20, y), "deploy-bot", fill="black", font=font)
+        draw.text((300, y), value, fill="black", font=font)
+        rects.append(draw.textbbox((300, y), value, font=font))
+    boxes, _, _ = rs.scan(img)
+    mask = Image.new("L", img.size, 0)
+    for rect, _ in boxes:
+        ImageDraw.Draw(mask).rectangle(rect, fill=255)
+    missed = [i for i, rect in enumerate(rects) if mask.crop(rect).getextrema() != (255, 255)]
+    assert not missed, missed
+
+
+# --------------------------------------------------------------------------- QR codes
+
+LINK = "https://example.com/docs/start?utm_source=poster&page=2"
+MFA_SEED = "otpauth://totp/Example:root?secret=JBSWY3DPEHPK3PXP&issuer=Example"
+QR = zxingcpp.BarcodeFormat.QRCode
+
+
+def qr_screen(codes, theme=LIGHT, size=(760, 330)):
+    """Codes given as (payload, x, y, pixels per square) under a line of ordinary page text."""
+    bg, fg, _ = theme
+    img = Image.new("RGB", size, bg)
+    ImageDraw.Draw(img).text((20, 12), "Scan the code to continue", fill=fg,
+                             font=ImageFont.truetype(r"C:\Windows\Fonts\segoeui.ttf", 15))
+    for payload, x, y, scale in codes:
+        code = Image.fromarray(zxingcpp.create_barcode(payload, QR).to_image(scale=scale)).convert("L")
+        img.paste(ImageOps.colorize(code, fg, bg), (x, y))
+    return img
+
+
+def readable_codes(img):
+    return [code.text for code in zxingcpp.read_barcodes(img, formats=QR)]
+
+
+def test_qr_link_in_text():
+    for theme, scale in ((LIGHT, 4), (DARK, 4), (LIGHT, 2), (DARK, 2)):
+        img = qr_screen([(LINK, 20, 50, scale)], theme)
+        boxes, _, lines = rs.scan(img)
+        assert boxes == [], boxes
+        # Exactly the caption and the link: nothing OCR made up from the squares.
+        assert rs.ocr_text(lines, []).splitlines() == ["Scan the code to continue", LINK], lines
+        assert readable_codes(rs.render(img, [])) == [LINK]
+
+
+def test_qr_with_mfa_seed_is_redacted():
+    for theme in (LIGHT, DARK):
+        img = qr_screen([(MFA_SEED, 20, 50, 4)], theme)
+        assert readable_codes(img) == [MFA_SEED]  # control: it can be read before redaction
+        boxes, _, lines = rs.scan(img)
+        rects = [rect for rect, _ in boxes]
+        assert len(boxes) == 1 and "MFA seed in QR code" in boxes[0][1], boxes
+        exported = rs.render(img, rects)
+        assert readable_codes(exported) == []
+        x, y, w, h = lines[-1][0][1]
+        assert exported.crop((x, y, x + w, y + h)).getextrema() == ((0, 0),) * 3  # no square left at all
+        shown = rs.ocr_text(lines, rects)
+        assert "otpauth" not in shown and "JBSWY3DPEHPK3PXP" not in shown, shown
+        assert shown.splitlines()[-1] == "[redacted]", shown
+        assert MFA_SEED in rs.ocr_text(lines, [])  # box turned off: the text follows
+
+
+def test_several_qr_codes_and_none():
+    img = qr_screen([(LINK, 20, 50, 3), (MFA_SEED, 250, 50, 3), ("https://example.org/b", 520, 50, 4)])
+    boxes, _, lines = rs.scan(img)
+    shown = rs.ocr_text(lines, [rect for rect, _ in boxes]).splitlines()
+    assert len(boxes) == 1 and sorted(shown[-3:]) == ["[redacted]", LINK, "https://example.org/b"], shown
+    assert sorted(readable_codes(rs.render(img, [rect for rect, _ in boxes]))) == [LINK, "https://example.org/b"]
+    assert rs.read_qr_codes(qr_screen([])) == []
+
+
+def test_qr_payload_rules():
+    def reasons(payload, terms=()):
+        return rs.qr_reasons(rs.clean_payload(payload), terms)
+    for payload in (MFA_SEED, "OTPAUTH-MIGRATION://offline?data=CjEKCkhlbGxv", "WIFI:T:WPA;S:Lab;P:hunter2;;",
+                    "wifi:P:hunter2;S:Lab;;", "https://example.com/login?token=abc123",
+                    "https://example.com/j/5551234?pwd=Zm9vYmFy", "https://example.com/#access_token=abc",
+                    "https://example.com/r?u=https%3A%2F%2Fexample.org%2F%3Ftoken%3Dabc123",
+                    "https://example.com/r?u=https%253A%252F%252Fexample.org%252F%253Fapi_key%253Dabc123",
+                    "https://example.com/cb?state=9f8a7b6c5d4e3f2a1b0c", "Server: lab\nPassword: hunter2\n",
+                    '{"user": "lab", "secret": "x9"}', "AKIAIOSFODNN7EXAMPLE",
+                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "arn:aws:iam::123456789012:role/Admin",
+                    "https://123456789012.signin.aws.amazon.com/console", "https://lab:hunter2@example.com/",
+                    "mailto:root@example.com", "mailto:root%40example.com", "tel:+12065550100",
+                    "BEGIN:VCARD\nFN:Lab\nEMAIL:root@example.com\nEND:VCARD",
+                    "AKIAIOSF\u200bODNN7EXAMPLE"):  # split by a zero-width character
+        assert reasons(payload), f"{payload!r} should be redacted"
+    for payload in (LINK, "https://example.com", "http://example.com/a/b.html#section-2",
+                    "https://docs.example.com/forms/d/e/1FAIpQLSdXk3vT9mZ2bQ7rN5cW8yH4jL6pA0sD/viewform",
+                    "https://example.com/watch?v=dQw4w9WgXcQ&t=42", "https://example.com/?utm_campaign=autumnfestival2026",
+                    "https://example.com/reset-password?lang=en", "https://example.com/?author=lab&keyword=aws",
+                    "https://example.com/search?q=cloud+security+engineer+jobs", "WIFI:T:nopass;S:Cafe Guest;;",
+                    "https://example.com/r?u=https%3A%2F%2Fexample.org%2Fdocs", "Table 12", ""):
+        assert not reasons(payload), f"{payload!r} should stay readable: {reasons(payload)}"
+    assert reasons("https://example.com/lab/start", ["lab"]) == {"user term"}
+    assert reasons("https://theosecuritylab.example.com", ["theosecuritylab"]) == {"user term"}
+
+
+def test_qr_payload_cannot_spoof_the_text():
+    # The right-to-left override would display this as a link that ends in "moc.elpmaxe".
+    assert rs.clean_payload("https://evil.example/\u202eexample.com\u2066\u200b\x07") == \
+        "https://evil.example/example.com"
+    assert rs.clean_payload("a\r\nb\u2028c\td\0") == "a b c d"  # one line, so it cannot fake other lines
+
+
+def test_qr_failure_is_logged_without_content():
+    img = qr_screen([(LINK, 20, 50, 4)])
+    records, original = [], zxingcpp.read_barcodes
+    handler = logging.Handler()
+    handler.emit = lambda record: records.append(record.getMessage())
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError(LINK)
+    rs.log.addHandler(handler)
+    zxingcpp.read_barcodes = broken
+    try:
+        _, _, lines = rs.scan(img)
+    finally:
+        zxingcpp.read_barcodes = original
+        rs.log.removeHandler(handler)
+    assert "Scan the code" in rs.ocr_text(lines, [])  # OCR still ran
+    assert records == ["QR decoding failed: RuntimeError"], records
 
 
 def png_chunks(path):
@@ -375,6 +594,15 @@ def test_clipboard_round_trip():
         width, height = struct.unpack("<ii", dib[4:12])
         assert (width, abs(height)) == img.size, (width, height)
         assert history[:4] == cloud[:4] == b"\0\0\0\0", (history, cloud)
+        rs.copy_text_to_clipboard("Region us-east-1")
+        win32clipboard.OpenClipboard()
+        try:
+            text = win32clipboard.GetClipboardData(win32clipboard.CF_UNICODETEXT)
+            history = win32clipboard.GetClipboardData(
+                win32clipboard.RegisterClipboardFormat("CanIncludeInClipboardHistory"))
+        finally:
+            win32clipboard.CloseClipboard()
+        assert text == "Region us-east-1" and history[:4] == b"\0\0\0\0", (text, history)
     finally:
         win32clipboard.OpenClipboard()
         try:

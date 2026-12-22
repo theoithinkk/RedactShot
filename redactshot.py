@@ -1,8 +1,9 @@
 """RedactShot: a region screenshot tool that blacks out credentials before the image leaves memory.
 
 Press Ctrl+Shift+S (and, unless --keep-os-shortcuts is given, Win+Shift+S or PrintScreen),
-drag a region, and RedactShot finds sensitive text with on-device Windows OCR. A review
-window shows the result exactly as it will be exported; adjust the boxes, then copy or save.
+drag a region or click a window, and RedactShot finds sensitive text with on-device Windows OCR.
+A review window shows the result exactly as it will be exported; adjust the boxes, then copy or
+save. Shift+PrintScreen captures the last region again.
 """
 import asyncio
 import ctypes
@@ -31,7 +32,7 @@ from urllib.parse import unquote
 
 import pywintypes
 import win32clipboard
-from PIL import Image, ImageColor, ImageDraw, ImageEnhance, ImageGrab, ImageOps, ImageTk
+from PIL import Image, ImageChops, ImageColor, ImageDraw, ImageEnhance, ImageGrab, ImageOps, ImageTk
 
 APP_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "RedactShot"
 TERMS_FILE = APP_DIR / "terms.txt"
@@ -114,6 +115,28 @@ PATTERNS = (
      re.compile(r"(?i)(?<![0-9a-f:])[0-9a-f]{2}(?:\s?:\s?[0-9a-f]{2}){7,}(?![0-9a-f])"), "raw", None),
 )
 
+# Tokens that announce themselves with a fixed prefix: (reason, prefix, usual length after the prefix, or 0 if it
+# varies). Only the prefix is a regex; _token_hits() follows the rest, because OCR splits long tokens into words
+# and drops underscores ("github pat 11AB..."), and terminals wrap them.
+TOKENS = tuple((reason, re.compile(prefix), length) for reason, prefix, length in (
+    # Installation tokens (ghs_) are either 36 characters or, since 2026, an ID and a JWT; the JWT rule finds those.
+    ("GitHub token", r"(?<![A-Za-z0-9])gh[pousr](?:\s?[_-]\s?|\s(?=[A-Za-z0-9]{20})|(?=[A-Za-z0-9]{28}))", 36),
+    ("GitHub token", r"(?<![A-Za-z0-9])g[iIl1|]thub(?:[_-]\s?pat[_\s-]?|\s?pat(?:_|\s?(?=[A-Za-z0-9]{20})))", 82),
+    ("Slack token", r"(?<![A-Za-z0-9])(?:xox[a-z]|xapp|xwfp)\s?[-\u2010-\u2015]\s?", 0),
+    ("Slack token", r"(?<!\d)\d{6,13}-\d{10,13}-(?=[A-Za-z0-9]{10})", 0),  # its middle, when OCR lost the prefix
+    ("Slack webhook URL", r"hooks\s?\.\s?s[lI1i]ack\s?\.\s?co(?:m|rn)\s?/\s?", 50),
+    ("Google API key", r"(?<![A-Za-z0-9])A[Iil1|]za", 35),
+    ("Google API key", r"(?<![A-Za-z0-9])AQ\s?\.?\s?Ab", 0),
+    ("Google client secret", r"(?<![A-Za-z0-9])G[O0]CS[P?]X\s?[-\u2010-\u2015]\s?", 28),
+    ("Google access token", r"(?<![A-Za-z0-9])ya29\s?[.,]\s?", 0),
+    ("Azure access key", r"(?i)AccountKey[\"']?\s?[=:]\s?[\"']?", 88),
+    ("Azure access key", r"(?i)SharedAccessKey[\"']?\s?[=:]\s?[\"']?", 44),
+    ("Azure SAS signature", r"(?i)[?&;]\s?sig\s?=\s?|(?<!\w)sig=(?=[\w%+/]{30})", 52),
+    # The tilde separates this from a UUID, so it has to be there unless OCR kept the Q.
+    ("Azure client secret", r"(?<![\w~.-])[\w~.-]{3}[0-9SB](?:[QO0]\s?~|Q\s?[-\u02dc])", 34),
+    ("JSON web token", r"(?<![A-Za-z0-9])ey[JjIl1]", 0),
+))
+
 
 def _fix_digits(text):
     """Undo OCR letter-for-digit swaps inside mostly-digit runs (1234567B9O12 -> 123456789012).
@@ -165,6 +188,56 @@ def _looks_like_secret(token):
     return not _camel_name(token)
 
 
+def _changes(text):
+    """How often neighbouring letters and digits differ in kind (upper, lower, digit), from 0 to 1.
+    Random base62 text averages 0.62; words, dates and IDs like "lab-2026" stay under 0.2, CamelCase under 0.4."""
+    kinds = ["d" if c.isdigit() else "u" if c.isupper() else "l" for c in text if c.isalnum()]
+    return sum(a != b for a, b in zip(kinds, kinds[1:])) / max(2, len(kinds))
+
+
+def _random(text):
+    return _changes(text) >= 0.3 and not _camel_name(text)
+
+
+def _scrambled(text):
+    """A long random token with hyphens, dots or underscores in it. OCR often loses or misreads the prefix that
+    names a token's type, and this is what is left. UUIDs and resource IDs have only one letter case."""
+    return (sum(map(str.isalnum, text)) >= 20 and any(map(str.isdigit, text)) and any(map(str.isupper, text))
+            and any(map(str.islower, text)) and _changes(text) >= 0.45)
+
+
+# Issuer ranges with the lengths they use: Visa, Mastercard, American Express, Diners, JCB, Discover, UnionPay, Maestro.
+_ISSUER_RE = re.compile(
+    r"4\d{12}(?:\d{3}){0,2}|(?:5[1-5]\d\d|222[1-9]|22[3-9]\d|2[3-6]\d\d|27[01]\d|2720)\d{12}|3[47]\d{13}"
+    r"|3(?:0[0-5]|[689]\d)\d{11}|35(?:2[89]|[3-8]\d)\d{12}|6(?:011|4[4-9]\d|5\d\d|2\d\d)\d{12}(?:\d{3})?"
+    r"|(?:5018|5020|5038|5893|6304|6759|676[1-3])\d{9,15}")
+_CARD_RE = re.compile(rf"(?<![\w.])(?=(\d(?:{_SEP}\d){{12,18}}))")
+_CARD_GROUPS_RE = re.compile(r"\d{4}(\D+)\d{4}\1\d{4}\1\d{4}|\d{4}(\D+)\d{6}\2\d{5}")
+
+
+def _luhn(digits):
+    total = sum(map(int, digits[-1::-2])) + sum(sum(divmod(2 * int(d), 10)) for d in digits[-2::-2])
+    return total % 10 == 0
+
+
+def _card_spans(text):
+    """Character spans of payment card numbers.
+
+    A bare run of digits must pass the Luhn check, or one number in ten that starts like a card would match.
+    Digits printed in a card's own groups (4-4-4-4, or 4-6-5 for American Express) do not have to: one digit
+    misread by OCR breaks the check, and little else is written that way.
+    """
+    for match in _CARD_RE.finditer(text):
+        at = [match.start() + i for i, c in enumerate(match.group(1)) if c.isdigit()]
+        for count in range(len(at), 12, -1):
+            start, end = at[0], at[count - 1] + 1
+            digits = "".join(text[i] for i in at[:count])
+            if (not re.match(r"\w", text[end:]) and _ISSUER_RE.fullmatch(digits)
+                    and (_luhn(digits) or _CARD_GROUPS_RE.fullmatch(text[start:end]))):
+                yield start, end
+                break
+
+
 def _pattern_hits(words):
     """Regex rules over the joined line, so a match OCR split into several words hits them all."""
     raw, spans = _join(words)
@@ -181,11 +254,14 @@ def _pattern_hits(words):
                     end = _run_end(words, b, words[b][1][3])
                     if end > b:
                         yield b + 1, end, "rest of a split ARN"
+    for start, end in _card_spans(variants["digits"]):
+        yield (*_words_in(spans, start, end), "payment card number")
     for i, (text, _) in enumerate(words):
         # The whole word must be key-like. Hyphenated resource IDs (i-0abc..., vol-...) are not
         # secrets and are everywhere in console screenshots, so they stay readable.
         token = _EDGE_PUNCT_RE.sub("", text)
-        if _TOKEN_RE.fullmatch(token) and _looks_like_secret(token):
+        if (_TOKEN_RE.fullmatch(token) and _looks_like_secret(token)
+                or "://" not in text and any(map(_scrambled, token.split("=")))):
             yield i, i, "secret key or token"
 
 
@@ -286,6 +362,136 @@ def _label_hits(lines):
                         i = j + 1
 
 
+def _rect(words):
+    """Bounding box (x0, y0, x1, y1) of some words."""
+    return (min(r[0] for _, r in words), min(r[1] for _, r in words),
+            max(r[0] + r[2] for _, r in words), max(r[1] + r[3] for _, r in words))
+
+
+def _runs(lines):
+    """Every run of words without a column break, top to bottom, as (line, first word, last word, rect)."""
+    runs = []
+    for li, words in enumerate(lines):
+        height, i = max((r[3] for _, r in words), default=0), 0
+        while i < len(words):
+            j = _run_end(words, i, height)
+            runs.append((li, i, j, _rect(words[i:j + 1])))
+            i = j + 1
+    return sorted(runs, key=lambda run: run[3][1])
+
+
+def _follow(words, last, got, length):
+    """Last word of a token OCR split into several, given how many characters its first words hold.
+
+    With a known length, take what is needed to fill it, whatever it looks like. Without one, take the
+    words that look random, stepping over a single piece that does not ("... Kj8 done x9Qr2LmZ41pT ...").
+    """
+    def random_word(i, size=1):
+        return i < len(words) and len(words[i][0]) >= size and _random(words[i][0])
+    while last + 1 < len(words) and _gap(words[last], words[last + 1]) <= words[last][1][3]:
+        more = got < length if random_word(last + 1) else got < 0.85 * length or (
+            not length and random_word(last + 2, 12) and _gap(*words[last + 1:last + 3]) <= words[last][1][3])
+        if not more and (length or not random_word(last + 1)):
+            break
+        last += 1
+        got += len(words[last][0])
+    return last, got
+
+
+def _token_hits(lines, runs):
+    """Tokens with a known prefix: the rest of the token on its line, then the lines it wraps onto."""
+    for li, words in enumerate(lines):
+        text, spans = _join(words)
+        for reason, regex, length in TOKENS:
+            for match in regex.finditer(text):
+                first, last = _words_in(spans, match.start(), match.end())
+                rest = text[match.end():spans[last][1]]
+                if len(rest) < 8:  # OCR split right after the prefix
+                    for text_after, _ in words[last + 1:last + 3]:
+                        if len(rest) < 12:
+                            last += 1
+                            rest += text_after
+                    if len(rest) < 12 or not _random(rest):
+                        continue
+                # The prefix alone is prose ("tokens start with ghp_"), and so is a placeholder (ghp_xxxxxxxx).
+                if not (any(map(str.isdigit, rest)) or _random(rest)):
+                    continue
+                last, got = _follow(words, last, len(rest), length)
+                yield li, first, last, reason
+                if not length or got < 0.9 * length:
+                    for lj, a, b in _wrapped(lines, runs, li, first, last):
+                        yield lj, a, b, reason
+
+
+def _wrapped(lines, runs, li, first, last):
+    """The following lines, if a token runs to the end of its line and they look like the rest of it.
+
+    A continuation starts where the token, its cell or its line starts, and is one unbroken random-looking
+    word. Text that merely follows a complete token fails that, and so does a last fragment of plain
+    letters ("done"), which stays readable.
+    """
+    words = lines[li]
+    height = max(r[3] for _, r in words)
+    if last < len(words) - 1 and _gap(words[last], words[last + 1]) <= 3 * height:
+        return
+    starts = {words[i][1][0] for i in (0, _run_start(words, first, height), first)}
+    top, edge = _rect(words[first:last + 1])[1:3]
+    for lj, a, b, (x0, y0, _, _) in runs:
+        if y0 <= top + 0.5 * height or min(abs(x0 - x) for x in starts) > height:
+            continue
+        word = lines[lj][a][0]
+        if y0 > top + 2.5 * height or not _random(word) or (len(word) < 8 and a != b):
+            return
+        end, _ = _follow(lines[lj], a, len(word), 0)
+        yield lj, a, end
+        if _rect(lines[lj][a:end + 1])[2] < edge - 4 * height:
+            return  # well short of the edge: the last line
+        top = y0
+
+
+# Upper case only, so prose about a "begin private key" line stays readable. Certificates and public keys do not match.
+_PEM_BEGIN_RE = re.compile(r"BEG[I1l|]N(?:\s?[A-Z0-9]+){0,3}?\s?PR[A-Z1l|]{1,3}ATE"
+                           r"|^(?!.*\bEND\b).*PR[A-Z1l|]{1,3}ATE\s?KEY(?:\s?BLOCK)?\s?[-\u2010-\u2015]")
+_PEM_END_RE = re.compile(r"END(?:\s?[A-Z0-9]+){0,3}?\s?PR[A-Z1l|]{1,3}ATE")
+_ANY_END_RE = re.compile(_PEM_END_RE.pattern + r"|[-\u2010-\u2015]\s?END\b")
+
+
+def _pem_blocks(lines, runs):
+    """Private key blocks as lists of runs, from the BEGIN to the END line, whatever the lines between look like.
+
+    If the other marker is outside the crop, cover the lines that follow without a blank line, up to the last
+    one that looks like key material. The same upwards from an END line whose BEGIN is cut off.
+    """
+    texts = [" ".join(text for text, _ in lines[li][a:b + 1]) for li, a, b, _ in runs]
+    done = set()
+    for step, marker, other in ((1, _PEM_BEGIN_RE, _ANY_END_RE), (-1, _PEM_END_RE, _PEM_BEGIN_RE)):
+        for at, text in enumerate(texts):
+            if at in done or not marker.search(text):
+                continue
+            block, sure, closed = [at], 1, bool(other.search(text))  # the first `sure` lines are key material
+            left, top, right, bottom = runs[at][3]
+            height, near, tail = bottom - top, True, False
+            i = at + step
+            while not closed and 0 <= i < len(runs):
+                x0, y0, x1, y1 = runs[i][3]
+                if x0 < right and x1 > left and (y0 - top) * step > 0.3 * height:
+                    if marker.search(texts[i]) or step > 0 and "BEGIN" in texts[i]:
+                        break  # another block starts before this one ended
+                    near = near and (y0 - bottom if step > 0 else top - y1) <= 3 * height
+                    block.append(i)
+                    closed = bool(other.search(texts[i]))
+                    long = len(texts[i]) >= 16
+                    unbroken = max(map(len, texts[i].split())) >= 40  # such as a line of nothing but "A"
+                    if near and (unbroken or _random(texts[i]) if long else tail):  # tail: a key's short last line
+                        sure = len(block)
+                    tail = near and long and sure == len(block)
+                    left, right, top, bottom = min(left, x0), max(right, x1), y0, y1
+                i += step
+            block = block if closed else block[:sure]
+            done.update(block)
+            yield [runs[i] for i in block]
+
+
 def _boxes_for(lines, hits, size):
     """One padded, clamped box per run of hit words; overlapping hits on a line become one box."""
     merged = []
@@ -295,16 +501,13 @@ def _boxes_for(lines, hits, size):
             merged[-1] = (li, a0, max(b, b0), reasons | {reason})
         else:
             merged.append((li, a, b, {reason}))
-    width, height = size
-    boxes = []
-    for li, a, b, reasons in merged:
-        rects = [rect for _, rect in lines[li][a:b + 1]]
-        x0 = max(0, math.floor(min(r[0] for r in rects) - PAD))
-        y0 = max(0, math.floor(min(r[1] for r in rects) - PAD))
-        x1 = min(width - 1, math.ceil(max(r[0] + r[2] for r in rects) + PAD))
-        y1 = min(height - 1, math.ceil(max(r[1] + r[3] for r in rects) + PAD))
-        boxes.append(((x0, y0, x1, y1), ", ".join(sorted(reasons))))
-    return boxes
+    return [(_padded(_rect(lines[li][a:b + 1]), size), ", ".join(sorted(reasons))) for li, a, b, reasons in merged]
+
+
+def _padded(rect, size):
+    x0, y0, x1, y1 = rect
+    return (max(0, math.floor(x0 - PAD)), max(0, math.floor(y0 - PAD)),
+            min(size[0] - 1, math.ceil(x1 + PAD)), min(size[1] - 1, math.ceil(y1 + PAD)))
 
 
 def detect(lines, size, terms=()):
@@ -320,12 +523,18 @@ def detect(lines, size, terms=()):
     # account name under "Account name" also sits in the top-right account menu, unlabelled.
     found = [" ".join(text for text, _ in lines[li][a:b + 1]) for li, a, b, _ in labelled]
     found = [value for value in found if len(_norm(value)) >= 4]  # short values match too much
-    hits = list(labelled)
+    runs = _runs(lines)
+    hits, blocks = [*labelled, *_token_hits(lines, runs)], []
+    for block in _pem_blocks(lines, runs):
+        hits += [(li, a, b, "private key") for li, a, b, _ in block]
+        # One box over the block as well, for lines of the key that the engine did not read at all.
+        x0, y0, x1, y1 = zip(*(rect for *_, rect in block))
+        blocks.append((_padded((min(x0), min(y0), max(x1), max(y1)), size), "private key"))
     for li, words in enumerate(lines):
         hits += [(li, a, b, reason) for a, b, reason in _pattern_hits(words)]
         hits += [(li, a, b, "user term") for a, b in _term_hits(words, terms)]
         hits += [(li, a, b, "same value as a labelled field") for a, b in _term_hits(words, found)]
-    return _boxes_for(lines, hits, size)
+    return blocks + _boxes_for(lines, hits, size)
 
 
 def _overlap(a, b):
@@ -357,6 +566,9 @@ def merge_boxes(boxes):
 # ---- QR codes
 # A code is a (payload, (x, y, w, h)) word, like OCR text. The payload is untrusted: it is only ever
 # shown as text, never opened, and never logged.
+
+UNREADABLE = "[unreadable QR code]"  # stands in for the payload
+UNREADABLE_REASON = "QR code that could not be read"
 
 # Named secrets: ?token=..., "password": "...". Unlike on a page, there are no buttons to confuse these with.
 _NAMED_SECRET_RE = re.compile(
@@ -398,12 +610,14 @@ def qr_reasons(payload, terms=()):
 
 
 def detect_qr(codes, size, terms=()):
-    """A box over the whole code for every payload that must be hidden, in the format of detect()."""
+    """A box over the whole code for every payload that must be hidden, in the format of detect().
+    A code that could not be read may hold anything, so it is hidden too."""
     boxes = []
     for code in codes:
-        reasons = qr_reasons(code[0], terms)
+        reasons = ([UNREADABLE_REASON] if code[0] == UNREADABLE
+                   else [f"{reason} in QR code" for reason in qr_reasons(code[0], terms)])
         if reasons:
-            boxes += _boxes_for([[code]], [(0, 0, 0, f"{reason} in QR code") for reason in reasons], size)
+            boxes += _boxes_for([[code]], [(0, 0, 0, reason) for reason in reasons], size)
     return boxes
 
 
@@ -568,21 +782,115 @@ def ocr_lines(img, scale=2.0):
     return asyncio.run(_recognize(engine, img, scale))
 
 
+def skipped_text(grey, runs):
+    """Boxes around rows of text-like ink that no OCR run read anything in.
+
+    The engine drops words it does not believe in, and a long random token is exactly that: a ghp_ token was
+    skipped in every pass more often than it was read. Rows of ink are found from horizontal contrast,
+    which letters have in every pixel row and ruled lines do not.
+    """
+    ink = ImageChops.difference(grey, ImageChops.offset(grey, 1, 0)).point(lambda v: 255 if v > 24 else 0)
+    ink.paste(0, (0, 0, 1, grey.height))  # offset() wraps around
+    draw = ImageDraw.Draw(ink)
+    for lines in runs:
+        for words in lines:
+            for _, (x, y, w, h) in words:
+                draw.rectangle((x - 2, y - 2, x + w + 2, y + h + 2), fill=0)
+    cell = 4  # pixels; rows are searched as bytes, one per cell, which keeps a full screen under 0.1 s
+    small = ink.crop((0, 0, grey.width + cell - 1, grey.height)).reduce((cell, 1))
+    data, width = small.tobytes(), small.width
+    bands, above = [], []  # [x0, x1, first row, last row] in cells and pixel rows; above: those in the last row
+    for y in range(small.height):
+        row, current = data[y * width:(y + 1) * width], []
+        for match in re.finditer(rb"[^\0](?:\0{0,2}[^\0]){19,}", row):  # 80 pixels of ink with gaps under 12
+            x0, x1 = match.span()
+            band = next((band for band in above if band[0] < x1 and band[1] > x0), None)
+            if band:
+                band[:] = min(band[0], x0), max(band[1], x1), band[2], y
+            else:
+                band = [x0, x1, y, y]
+                bands.append(band)
+            current.append(band)
+        above = current
+    boxes = []
+    for x0, x1, y0, y1 in bands:
+        height = y1 - y0 + 1  # about the height of a lowercase x, so tall letters need more on both sides
+        if 4 <= height <= 24:
+            boxes.append((max(0, x0 * cell - 4), max(0, y0 - height // 2 - 2),
+                          min(grey.width, x1 * cell + 4), min(grey.height, y1 + height // 2 + 3)))
+    return boxes
+
+
+def cut_pieces(grey, box):
+    """Split a row of text into pieces of a dozen letters or so, cutting in the emptiest column nearby."""
+    x0, y0, x1, y1 = box
+    height, pieces = y1 - y0, []
+    while x1 - x0 > 8 * height:
+        def ink(x):
+            low, high = grey.crop((x, y0, x + 1, y1)).getextrema()
+            return high - low
+        cut = min(range(x0 + 5 * height, x0 + 7 * height), key=ink)
+        pieces.append((x0, y0, cut, y1))
+        x0 = cut
+    return pieces + [(x0, y0, x1, y1)]
+
+
+async def _reread(img, grey, boxes):
+    """OCR rows of text again in short pieces, which the engine is much more willing to read.
+    All pieces go into one image, one per line, so this costs a single extra pass."""
+    pieces = [(i, piece) for i, box in enumerate(boxes) for piece in cut_pieces(grey, box)]
+    pieces = pieces[:300]  # far more than any page of text needed; a photo can look like thousands of rows
+    rgb, gap = img.convert("RGB"), 16
+    sheet = Image.new("RGB", (max(p[2] - p[0] for _, p in pieces) + 2 * gap,
+                              sum(p[3] - p[1] + gap for _, p in pieces) + gap), match_color(rgb, boxes[0]))
+    places, y = [], gap
+    for i, piece in pieces:
+        sheet.paste(rgb.crop(piece), (gap, y))
+        places.append((i, piece, y))
+        y += piece[3] - piece[1] + gap
+    engine, max_dim = _ocr_engine()
+    rows = {}
+    for words in await _recognize(engine, sheet, min(2.0, max_dim / max(sheet.size))):
+        for text, (x, y, w, h) in words:
+            i, piece, top = min(places, key=lambda p: abs(p[2] + (p[1][3] - p[1][1]) / 2 - y - h / 2))
+            rows.setdefault(i, []).append((text, (x - gap + piece[0], y - top + piece[1], w, h)))
+    return [sorted(words, key=lambda word: word[1][0]) for words in rows.values()]
+
+
+def _code_rect(position, grey):
+    """(bounding box, plausible) of a located code. Without decoded data to confirm it, a location is only
+    believed if it is an upright square of at least 30 pixels with a mix of dark and light nearly everywhere.
+    Table text gives other shapes, and three checkboxes in a square have nothing between them."""
+    corners = [(c.x, c.y) for c in (position.top_left, position.top_right,
+                                    position.bottom_right, position.bottom_left)]
+    xs, ys = zip(*corners)
+    x, y, w, h = min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)
+    sides = [math.dist(a, b) for a, b in zip(corners, corners[1:] + corners[:1])]
+    if min(sides) < 30 or max(sides) > 1.15 * min(sides) or max(w, h) > 1.2 * max(sides):
+        return (x, y, w, h), False
+    crop = grey.crop((x, y, x + w, y + h))
+    low, high = crop.getextrema()
+    thirds = crop.point(lambda v: 255 if v > (low + high) / 2 else 0).resize((3, 3), Image.BOX).getdata()
+    return (x, y, w, h), sum(50 < share < 205 for share in thirds) >= 7  # damage may fill a part or two
+
+
 def read_qr_codes(img):
-    """Every QR code in the image as (cleaned payload, (x, y, w, h))."""
-    try:
-        import zxingcpp
-        codes = []
-        for code in zxingcpp.read_barcodes(img.convert("RGB"), formats=zxingcpp.BarcodeFormat.QRCode,
-                                           text_mode=zxingcpp.TextMode.Plain):
-            corners = (code.position.top_left, code.position.top_right,
-                       code.position.bottom_right, code.position.bottom_left)
-            xs, ys = [c.x for c in corners], [c.y for c in corners]
-            codes.append((clean_payload(code.text), (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))))
-        return codes
-    except Exception as exc:  # text redaction must still run; only the error type, never the content
-        log.error("QR decoding failed: %s", type(exc).__name__)
-        return []
+    """Every QR code in the image as (cleaned payload, (x, y, w, h)); the payload is UNREADABLE for a code
+    that was located but not decoded."""
+    import zxingcpp
+    codes, unread, grey = [], [], img.convert("L")
+    for code in zxingcpp.read_barcodes(img.convert("RGB"), formats=zxingcpp.BarcodeFormat.QRCode,
+                                       text_mode=zxingcpp.TextMode.Plain, return_errors=True):
+        rect, plausible = _code_rect(code.position, grey)
+        if code.valid:
+            codes.append((clean_payload(code.text), rect))
+        elif plausible:
+            unread.append((UNREADABLE, rect))
+    for code in sorted(unread, key=lambda code: -code[1][2]):  # one failed code is reported several times
+        x, y, w, h = code[1]
+        if all(_overlap((x, y, x + w, y + h), (x2, y2, x2 + w2, y2 + h2)) < 0.5 for _, (x2, y2, w2, h2) in codes):
+            codes.append(code)
+    return codes
 
 
 def cover_word(grey, rect):
@@ -594,7 +902,7 @@ def cover_word(grey, rect):
     """
     x0, y0, x1, y1 = rect
     top, bottom = max(0, y0 + PAD - 1), min(grey.height, y1 - PAD + 2)  # one row past the letters, so a
-    height = max(1, bottom - top - 2)  # tall stroke does not look like a blank column
+    height = min(max(1, bottom - top - 2), 60)  # tall stroke does not look like a blank column
     start = last = x1 - PAD
     for x in range(start + 1, min(grey.width, start + 30 * height)):
         low, high = grey.crop((x, top, x + 1, bottom)).getextrema()
@@ -617,21 +925,45 @@ async def _recognize_all(img):
     return await asyncio.gather(*(_recognize(e, img, *p) for e, p in zip(engines, passes)))
 
 
+def add_skipped(img, grey, runs):
+    """The runs, with text the engine skipped in all of them read again and added."""
+    skipped = skipped_text(grey, runs)
+    more = asyncio.run(_reread(img, grey, skipped)) if skipped else []
+    return [fill_gaps(run, [more], img.size) for run in runs] if more else runs
+
+
+OCR_FAILED = "OCR FAILED: no text was auto-redacted. Draw boxes over anything sensitive."
+QR_FAILED = "QR codes were not checked: the decoder failed. Cover any code yourself."
+QR_UNREADABLE = "A QR code could not be read, so it is covered. Turn its box off only if you know what it holds."
+
+
 def scan(img, terms=()):
-    """OCR in every pass, read QR codes, and detect; returns (merged boxes, seconds, lines).
+    """OCR in every pass, read QR codes, and detect; returns (merged boxes, seconds, lines, warnings).
 
     lines, for the Text view, is the OCR run that read the most characters, with its gaps filled from
-    the others, plus one line per QR code.
+    the others, plus one line per QR code. warnings are the messages for the banner, worst first. OCR and
+    QR decoding fail separately, so one of them still protects what it can when the other breaks.
     """
-    start = time.perf_counter()
-    runs = [join_rows(lines) for lines in asyncio.run(_recognize_all(img))]
-    runs = [fill_gaps(run, runs[:i] + runs[i + 1:], img.size) for i, run in enumerate(runs)]
-    grey = img.convert("L")
+    start, warnings, runs, grey = time.perf_counter(), [], [[]], img.convert("L")
+    try:
+        runs = [join_rows(lines) for lines in asyncio.run(_recognize_all(img))]
+        runs = [fill_gaps(run, runs[:i] + runs[i + 1:], img.size) for i, run in enumerate(runs)]
+        runs = add_skipped(img, grey, runs)
+    except Exception:
+        log.exception("OCR failed")
+        warnings.append(OCR_FAILED)
     boxes = [(cover_word(grey, rect), reason) for lines in runs for rect, reason in detect(lines, img.size, terms)]
     best = max(runs, key=lambda lines: sum(len(text) for words in lines for text, _ in words))
-    codes = read_qr_codes(img)
+    try:
+        codes = read_qr_codes(img)
+    except Exception as exc:  # only the error type is logged, never the content
+        log.error("QR decoding failed: %s", type(exc).__name__)
+        codes = []
+        warnings.append(QR_FAILED)
+    if any(text == UNREADABLE for text, _ in codes):
+        warnings.append(QR_UNREADABLE)
     boxes += detect_qr(codes, img.size, terms)
-    return merge_boxes(boxes), time.perf_counter() - start, add_qr_lines(best, codes)
+    return merge_boxes(boxes), time.perf_counter() - start, add_qr_lines(best, codes), warnings
 
 
 # --------------------------------------------------------------------------- export
@@ -760,14 +1092,21 @@ def save_settings(settings):
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+dwmapi = ctypes.WinDLL("dwmapi")
 
 LRESULT = ctypes.c_ssize_t  # pointer-sized; the default c_int return overflows on 64-bit
 HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
 
 class KBDLLHOOKSTRUCT(ctypes.Structure):
     _fields_ = [("vkCode", wintypes.DWORD), ("scanCode", wintypes.DWORD), ("flags", wintypes.DWORD),
                 ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD)]
 
 
 user32.SetWindowsHookExW.argtypes = (ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD)
@@ -789,6 +1128,16 @@ user32.GetForegroundWindow.restype = wintypes.HWND
 user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
 user32.AttachThreadInput.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
 user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+user32.EnumWindows.argtypes = (WNDENUMPROC, wintypes.LPARAM)
+user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+user32.IsIconic.argtypes = (wintypes.HWND,)
+user32.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
+user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+user32.MonitorFromRect.argtypes = (ctypes.POINTER(wintypes.RECT), wintypes.DWORD)
+user32.MonitorFromRect.restype = wintypes.HMONITOR
+user32.GetMonitorInfoW.argtypes = (wintypes.HMONITOR, ctypes.POINTER(MONITORINFO))
+dwmapi.DwmGetWindowAttribute.argtypes = (wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
+dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long  # HRESULT, 0 is success
 kernel32.GetModuleHandleW.argtypes = (wintypes.LPCWSTR,)
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 
@@ -803,10 +1152,51 @@ SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN = 76, 77
 MB_ICONWARNING, MB_TOPMOST = 0x30, 0x40000
 GA_ROOT = 2
 HOTKEY_ID = 1
+GWL_EXSTYLE, WS_EX_TRANSPARENT, WS_EX_TOOLWINDOW = -20, 0x20, 0x80
+DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_CLOAKED = 9, 14
+MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTONEAREST = 0, 2
 
 
 def _pressed(vk):
     return bool(user32.GetAsyncKeyState(vk) & 0x8000)
+
+
+def list_windows():
+    """Bounds (x0, y0, x1, y1) of the windows a person would call windows, topmost first."""
+    found = []
+
+    def visit(hwnd, _):
+        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+            return True
+        # Tool windows are the taskbar, tooltips and floating palettes; transparent ones are overlays that let
+        # clicks through and often cover the whole screen without showing anything.
+        if user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT):
+            return True
+        name = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(hwnd, name, len(name))
+        # Cloaked windows are on another virtual desktop, or are suspended Store apps: "visible" but not shown.
+        cloaked, rect = wintypes.DWORD(), wintypes.RECT()
+        dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+        # Not GetWindowRect, which includes the invisible resize border around every window.
+        failed = dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect),
+                                              ctypes.sizeof(rect))
+        if not failed and not cloaked.value and name.value not in ("Progman", "WorkerW"):  # the desktop itself
+            found.append((rect.left, rect.top, rect.right, rect.bottom))
+        return True
+
+    callback = WNDENUMPROC(visit)  # referenced until EnumWindows returns, which is when the last call is over
+    user32.EnumWindows(callback, 0)
+    return found
+
+
+def monitor_rect(box, flag=MONITOR_DEFAULTTONEAREST):
+    """Bounds of the monitor that a screen box is on, or None (only with MONITOR_DEFAULTTONULL)."""
+    monitor = user32.MonitorFromRect(ctypes.byref(wintypes.RECT(*box)), flag)
+    info = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+    if not monitor or not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+        return None
+    r = info.rcMonitor
+    return r.left, r.top, r.right, r.bottom
 
 
 def bring_to_front(win):
@@ -831,7 +1221,7 @@ class KeyListener(threading.Thread):
 
     Hotkey messages and low-level hook callbacks are delivered to the thread that registered
     them, so this thread runs its own Win32 message loop. It never touches Tk; it only puts
-    ("trigger",) on a queue that the Tk thread polls.
+    ("trigger",) or, for Shift+PrintScreen, ("repeat",) on a queue that the Tk thread polls.
     """
 
     def __init__(self, events, take_os_keys):
@@ -894,7 +1284,8 @@ class KeyListener(threading.Thread):
         if vk == VK_SNAPSHOT or (vk == ord("S") and win and _pressed(VK_SHIFT)):
             if vk not in self._held:  # the first key-down, not auto-repeat
                 self._held.add(vk)
-                self.events.put(("trigger",))
+                repeat = vk == VK_SNAPSHOT and _pressed(VK_SHIFT)
+                self.events.put(("repeat",) if repeat else ("trigger",))
             if win:
                 # With the combo swallowed, Windows would see a lone Win tap on release and open
                 # Start. A dummy key in between stops that (the AutoHotkey "mask key" trick).
@@ -906,12 +1297,34 @@ class KeyListener(threading.Thread):
 
 # --------------------------------------------------------------------------- windows
 
-class CaptureOverlay:
-    """Full-screen, dimmed, frozen copy of the desktop. Drag to pick a region; Esc, right-click
-    or a click without a drag cancels."""
+# Boxes here are (x0, y0, x1, y1) with x1 and y1 exclusive. Screen boxes count from the primary monitor's corner,
+# so they can be negative; shot boxes count from the corner of the frozen grab.
 
-    def __init__(self, root, shot, origin, on_done):
-        self.shot, self.on_done, self.start = shot, on_done, None
+def shift_box(box, dx, dy):
+    return box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy
+
+
+def clamp_box(box, size):
+    """The part of a shot box that is inside the shot, or None if under 5 pixels of it are."""
+    x0, y0, x1, y1 = max(0, box[0]), max(0, box[1]), min(size[0], box[2]), min(size[1], box[3])
+    return (x0, y0, x1, y1) if x1 - x0 >= 5 and y1 - y0 >= 5 else None
+
+
+def box_at(boxes, x, y):
+    """The first box that contains a point, which is the topmost window if they are in that order."""
+    return next((b for b in boxes if b[0] <= x < b[2] and b[1] <= y < b[3]), None)
+
+
+class CaptureOverlay:
+    """Full-screen, dimmed, frozen copy of the desktop. Drag a region or click a window; F takes the
+    monitor under the cursor, R the last region again. Esc, right-click or a click on no window cancels.
+
+    windows (topmost first) and last are shot boxes. on_done gets the crop and its shot box, or None twice.
+    """
+
+    def __init__(self, root, shot, origin, windows, last, on_done):
+        self.shot, self.origin, self.windows, self.last, self.on_done = shot, origin, windows, last, on_done
+        self.start = None
         self.win = tk.Toplevel(root)
         self.win.title("RedactShot Capture")
         self.win.overrideredirect(True)
@@ -923,36 +1336,69 @@ class CaptureOverlay:
         self.canvas.pack()
         self.canvas.create_image(0, 0, anchor="nw", image=self.photo)
         self.rect = self.canvas.create_rectangle(0, 0, 0, 0, outline="#00a8ff", width=2, state="hidden")
+        x, y = self.win.winfo_pointerx() - origin[0], self.win.winfo_pointery() - origin[1]
+        self._draw_hint(self._monitor(x, y))
+        self._outline(box_at(self.windows, x, y))
+        self.canvas.bind("<Motion>", lambda e: self._outline(box_at(self.windows, e.x, e.y)))
         self.canvas.bind("<ButtonPress-1>", self.press)
         self.canvas.bind("<B1-Motion>", self.drag)
         self.canvas.bind("<ButtonRelease-1>", self.release)
         self.canvas.bind("<ButtonPress-3>", lambda _e: self.finish(None))
-        self.win.bind("<Escape>", lambda _e: self.finish(None))
+        self.win.bind("<KeyPress>", self.key)
         bring_to_front(self.win)
 
-    def _clamp(self, event):
-        return (min(max(event.x, 0), self.shot.width), min(max(event.y, 0), self.shot.height))
+    def _monitor(self, x, y):
+        """Shot box of the monitor at a point of the shot."""
+        x, y = x + self.origin[0], y + self.origin[1]
+        rect = monitor_rect((x, y, x + 1, y + 1))
+        return rect and clamp_box(shift_box(rect, -self.origin[0], -self.origin[1]), self.shot.size)
+
+    def _draw_hint(self, monitor):
+        """The keys, at the top of the monitor in use. Drawn on the overlay only: crops come from the shot."""
+        x0, y0, x1, _ = monitor or (0, 0, *self.shot.size)
+        keys = "Drag: region    Click: window    F: full screen" + ("    R: last region" if self.last else "")
+        text = self.canvas.create_text((x0 + x1) // 2, y0 + 24, text=keys + "    Esc: cancel", fill=FG, font=FONT)
+        left, top, right, bottom = self.canvas.bbox(text)
+        plate = self.canvas.create_rectangle(left - 12, top - 5, right + 12, bottom + 5, fill=BG, outline="")
+        self.canvas.tag_lower(plate, text)
+
+    def _outline(self, box):
+        if box:
+            self.canvas.coords(self.rect, *box)
+        self.canvas.itemconfigure(self.rect, state="normal" if box else "hidden")
+
+    def _drag_box(self, event):
+        (x0, y0), x1, y1 = self.start, event.x, event.y
+        return min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)
+
+    def _is_click(self, event):
+        return max(abs(event.x - self.start[0]), abs(event.y - self.start[1])) < 5
+
+    def key(self, event):
+        key = event.keysym.lower()
+        if key == "escape":
+            self.finish(None)
+        elif key == "f":
+            self.finish(self._monitor(event.x, event.y))
+        elif key == "r" and self.last:
+            self.finish(self.last)
 
     def press(self, event):
-        self.start = self._clamp(event)
+        self.start = event.x, event.y
 
     def drag(self, event):
-        if self.start:
-            self.canvas.coords(self.rect, *self.start, *self._clamp(event))
-            self.canvas.itemconfigure(self.rect, state="normal")
+        if self.start and not self._is_click(event):  # until then the window under the cursor stays outlined
+            self._outline(self._drag_box(event))
 
     def release(self, event):
-        if not self.start:
-            return
-        (x0, y0), (x1, y1) = self.start, self._clamp(event)
-        box = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
-        too_small = box[2] - box[0] < 5 or box[3] - box[1] < 5  # a click, not a drag
-        self.finish(None if too_small else self.shot.crop(box))
+        if self.start:
+            click = self._is_click(event)
+            self.finish(box_at(self.windows, *self.start) if click else clamp_box(self._drag_box(event), self.shot.size))
 
-    def finish(self, crop):
+    def finish(self, box):
         self.win.destroy()
-        self.shot = self.photo = None  # the full-screen grab is no longer referenced
-        self.on_done(crop)
+        shot, self.shot, self.photo = self.shot, None, None  # the full-screen grab is no longer referenced
+        self.on_done(shot.crop(box) if box else None, box)
 
 
 @dataclass
@@ -1029,8 +1475,7 @@ class ReviewWindow:
                                    max(1, round(crop.height * self.scale))), Image.LANCZOS)
         self.photo = ImageTk.PhotoImage(preview)
 
-        self.banner = tk.Label(self.win, bg=DANGER, fg="white", font=FONT, padx=12, pady=6,
-                               text="OCR failed: nothing was auto-redacted. Draw boxes over anything sensitive.")
+        self.banner = tk.Label(self.win, bg=DANGER, fg="white", font=FONT, padx=12, pady=6)
         self.canvas = tk.Canvas(self.win, width=preview.width, height=preview.height, bg=BG,
                                 highlightthickness=0, cursor="tcross")
         self.canvas.pack(padx=12, pady=(12, 0))
@@ -1075,8 +1520,9 @@ class ReviewWindow:
         self.win.geometry(f"+{max(0, x)}+{max(0, y)}")
         bring_to_front(self.win)
 
-    def scan_done(self, found, seconds, lines, failed):
-        if failed:
+    def scan_done(self, found, seconds, lines, warnings):
+        if warnings:
+            self.banner.configure(text="\n".join(warnings))
             self.banner.pack(before=self.canvas, fill="x")
         self.boxes += [Box(rect, reason) for rect, reason in found]
         self.lines = lines
@@ -1308,14 +1754,16 @@ class App:
         self.busy = False
         self.review = None
         self.session = 0
+        self.origin = (0, 0)  # screen position of the current shot
+        self.last = None  # screen box of the last capture; coordinates only, never pixels
         self.settings = load_settings()
 
     def poll(self):
         try:
             while True:
                 event = self.events.get_nowait()
-                if event[0] == "trigger":
-                    self.start_capture()
+                if event[0] in ("trigger", "repeat"):
+                    self.start_capture(repeat=event[0] == "repeat")
                 elif event[0] == "scanned" and self.review and event[1] == self.session:
                     self.review.scan_done(*event[2:])
         except queue.Empty:
@@ -1325,23 +1773,38 @@ class App:
         finally:
             self.root.after(50, self.poll)
 
-    def start_capture(self):
+    def start_capture(self, repeat=False):
         if self.busy:
             return  # a capture or review is already open
         self.busy = True
         try:
             # Grab first, before any RedactShot window exists, so none of them ends up in the shot.
             shot = ImageGrab.grab(all_screens=True)
-            origin = (user32.GetSystemMetrics(SM_XVIRTUALSCREEN), user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
-            CaptureOverlay(self.root, shot, origin, self.region_selected)
+            self.origin = (user32.GetSystemMetrics(SM_XVIRTUALSCREEN), user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+            last = self.last_box(shot.size)
+            if repeat and last:
+                self.region_selected(shot.crop(last), last)
+                return
+            boxes = (clamp_box(self.to_shot(box), shot.size) for box in list_windows())
+            CaptureOverlay(self.root, shot, self.origin, list(filter(None, boxes)), last, self.region_selected)
         except Exception:
             log.exception("capture failed")
             self.done()
 
-    def region_selected(self, crop):
+    def to_shot(self, box):
+        return shift_box(box, -self.origin[0], -self.origin[1])
+
+    def last_box(self, size):
+        """Shot box of the last capture, or None if it is no longer on any monitor (one was unplugged)."""
+        if self.last and monitor_rect(self.last, MONITOR_DEFAULTTONULL):
+            return clamp_box(self.to_shot(self.last), size)
+        return None
+
+    def region_selected(self, crop, box):
         if crop is None:
             self.done()
             return
+        self.last = shift_box(box, *self.origin)
         self.session += 1
         self.review = ReviewWindow(self.root, crop, self.settings, self.done)
         try:
@@ -1353,11 +1816,11 @@ class App:
 
     def scan_worker(self, session, crop, terms):
         try:
-            boxes, seconds, lines = scan(crop, terms)
-            self.events.put(("scanned", session, boxes, seconds, lines, False))
+            self.events.put(("scanned", session, *scan(crop, terms)))
         except Exception:
-            log.exception("OCR failed")
-            self.events.put(("scanned", session, [], 0, [], True))  # fail closed: banner, manual boxes
+            log.exception("scan failed")
+            # Fail closed: nothing was checked, so show both warnings and leave the boxes to the user.
+            self.events.put(("scanned", session, [], 0, [], [OCR_FAILED, QR_FAILED]))
 
     def done(self):
         self.review = None

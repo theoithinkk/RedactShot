@@ -5,17 +5,22 @@ AWS console screens with PIL, run the real Windows OCR, and check that every fak
 fully covered and unreadable after export. All values here are fake or AWS documentation examples.
 """
 import logging
+import queue
+import random
 import re
+import string
 import struct
 import sys
 import tempfile
 import time
+import tkinter as tk
 import traceback
 from pathlib import Path
+from types import SimpleNamespace
 
 import win32clipboard
 import zxingcpp
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 import redactshot as rs
 
@@ -131,6 +136,139 @@ def test_secrets_and_tokens():
                  "/var/lib/docker2/overlay2", "Create access key", "Password", "Security credentials",
                  "Retrieve access keys", "Multi-factor authentication (MFA)", "10:15:32",
                  "aa:bb:cc:dd:ee:ff")
+
+
+# Fake tokens in their real formats. Every prefix is assembled from pieces, because repository secret scanners
+# match on the literal text and would block a push that contains one.
+UPPER36 = string.ascii_uppercase + string.digits
+BASE62 = string.ascii_letters + string.digits
+BASE64 = BASE62 + "+/"
+JWT = ("ey" + "JhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "ey" + "JzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkphbmUgRG9lIn0",
+       "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c")
+PEM_BEGIN, PEM_END = ("-----%s RSA " % word + "PRIVATE" + " KEY-----" for word in ("BEGIN", "END"))
+
+
+def fake_tokens(rng):
+    def pick(alphabet, count):
+        return "".join(rng.choices(alphabet, k=count))
+    return {
+        "GitHub token": "ghp" + "_" + pick(BASE62, 36),
+        "GitHub fine-grained token": "github" + "_pat_" + pick(BASE62, 22) + "_" + pick(BASE62, 59),
+        "Slack token": "xox" + "b-" + pick(string.digits, 12) + "-" + pick(string.digits, 13) + "-" + pick(BASE62, 24),
+        "Slack app token": "xapp" + "-1-A" + pick(UPPER36, 10) + "-" + pick(string.digits, 13) + "-"
+                           + pick("0123456789abcdef", 64),
+        "Slack webhook URL": "https://hooks.slack" + ".com/services/T" + pick(UPPER36, 10) + "/B" + pick(UPPER36, 10)
+                             + "/" + pick(BASE62, 24),
+        "Google API key": "AI" + "zaSy" + pick(BASE62 + "-_", 33),
+        "Google auth key": "AQ" + ".Ab" + pick(BASE62 + "-_", 48),
+        "Google client secret": "GOC" + "SPX-" + pick(BASE62 + "-_", 28),
+        "Google access token": "ya" + "29.a0" + pick(BASE62 + "-_", 100),
+        "Azure access key": "Account" + "Key=" + pick(BASE64, 86) + "==",
+        "Azure shared key": "SharedAccess" + "Key=" + pick(BASE64, 43) + "=",
+        "Azure SAS signature": "&s" + "ig=" + pick(BASE62, 40) + "%2F" + pick(BASE62, 3) + "%3D",
+        "Azure client secret": pick(BASE62, 3) + "8" + "Q~" + pick(BASE62 + "-_.~", 34),
+        "JSON web token": ".".join(JWT),
+    }
+
+
+def fake_pem(rng, lines=10):
+    body = ["".join(rng.choices(BASE64, k=64)) for _ in range(lines)] + ["".join(rng.choices(BASE64, k=10)) + "=="]
+    return [PEM_BEGIN, *body, PEM_END]
+
+
+def test_tokens_with_a_prefix():
+    for seed in range(30):
+        for name, token in fake_tokens(random.Random(seed)).items():
+            assert_hidden(f"Value {token} rest", [token])
+            assert rs.qr_reasons(token), f"{name} in a QR code"  # the same rules run on QR payloads
+    tokens = fake_tokens(random.Random(1))
+    # As OCR returns them: underscores lost, one token split into several words, I and l swapped.
+    body = "aB3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0dF3hJ6"
+    assert_hidden("gh" + f"p {body} ok", ["ghp", body])
+    assert_hidden("gh" + f"p_{body[:9]} {body[9:20]} {body[20:]} ok", ["ghp_" + body[:9], body[9:20], body[20:]])
+    assert_hidden("github" + f" pat 11{body[:20]} {body}{body[:20]}xyz ok",
+                  ["github", "pat", "11" + body[:20], body + body[:20] + "xyz"])
+    assert_hidden("Al" + "zaSy" + body[:33] + " ok", ["AlzaSy" + body[:33]])
+    path = "corn/services/T0AB3CD4E5F/B0CD4EF5G6H/" + body[:24]
+    assert_hidden(f"https://hooks.s1ack. {path} ok", ["https://hooks.s1ack.", path])
+    header, payload, signature = JWT
+    assert_hidden(f"Bearer {header} . {payload} {signature[:20]} {signature[20:]}",
+                  [header, ".", payload, signature[:20], signature[20:]])
+    assert_hidden("xapp" + "-1 -A0B1C2D3 E4F-1234567890123-" + "0a1b2c3d4e5f" * 4 + " ok",
+                  ["xapp-1", "-A0B1C2D3", "E4F-1234567890123-" + "0a1b2c3d4e5f" * 4])
+    # The prefix misread altogether: what is left is still a long random word.
+    assert_hidden(tokens["Google API key"].replace("AIza", "Ai2a"))
+    # The reason names the kind of token.
+    reasons = rs.detect([line(tokens["GitHub token"])], SIZE)[0][1]
+    assert "GitHub token" in reasons, reasons
+
+
+def test_token_near_misses():
+    github = "ghp" + "_"
+    assert_clean(f"Classic tokens start with {github} and are 40 characters long", github + "x" * 36,
+                 "GitHub PAT expires 2026-11-25", "github pat documentation 2026", "ghostwriter2026 ghosts gopher",
+                 "Keys start with AIza and have 39 characters", "AIza 39-character keys", "Shota Aizawa 2026",
+                 "Set SLACK_TOKEN=xoxb-your-token-here", "https://hooks.slack.com/services/... goes here",
+                 "ya29. prefix", "AccountKey=<your key>", "sig = hashlib.sha256(data).hexdigest()",
+                 "eyJ is how a JSON web token starts", "commit 3f2a9c81d4e5", "72f988bf-86f1-41af-91ab-2d7cd011db47",
+                 "Screenshot_2026-11-25_at_10.15.32_AM.png", "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+                 "AmazonEC2ContainerRegistryReadOnly-v2", "S3-Outposts_GetBucketACL-2006-03-01",
+                 "Win32_OperatingSystem.LastBootUpTime")
+
+
+def test_wrapped_tokens():
+    header, payload, signature = JWT
+    text = f"{header}.{payload}.{signature}"
+    rows = [text[i:i + 50] for i in range(0, len(text), 50)]
+    prompt = line("PS C:\\lab> git status", y=10 + 20 * len(rows))
+    lines = [line(row, y=10 + 20 * i) for i, row in enumerate(rows)] + [prompt]
+    assert covered_words(lines) == rows, covered_words(lines)
+    # A terminal wraps back to its left edge, not to where the token started.
+    lines = [line("Authorization: Bearer " + text[:28])] + [line(text[28:78], y=30), line(text[78:], y=50)]
+    assert covered_words(lines) == [text[:28], text[28:78], text[78:]], covered_words(lines)
+    # Text under a complete token is not a continuation.
+    after = [line(".".join(JWT)), line("aws-hardening-lab-2026 is ready", y=30), line("Done in 3 seconds", y=50)]
+    assert covered_words(after) == [".".join(JWT)], covered_words(after)
+
+
+def test_private_key_block():
+    pem = fake_pem(random.Random(4))
+    # Lines that do not look random at all are covered too, and what surrounds the block is not.
+    pem[3], pem[6] = "A" * 64, "misread as some words"
+    text = ["PS C:\\lab> cat key.pem", *pem, "PS C:\\lab> git status", "On branch main"]
+    lines = [line(row, y=10 + 20 * i) for i, row in enumerate(text)]
+    assert covered_words(lines) == " ".join(pem).split(), covered_words(lines)
+    # A line the engine never returned is still inside the block's box.
+    without = lines[:5] + lines[6:]
+    x, y, w, h = lines[5][0][1]
+    assert any(b[0] <= x and b[1] <= y and b[2] >= x + w and b[3] >= y + h for b, _ in rs.detect(without, SIZE))
+    # END, or BEGIN, outside the crop.
+    assert covered_words(lines[:9]) == " ".join(pem[:8]).split(), covered_words(lines[:9])
+    assert covered_words(lines[6:]) == " ".join(pem[5:]).split(), covered_words(lines[6:])
+    cut = lines[:5] + [line("Remember to rotate the key", y=110), line("every ninety days", y=130)]
+    assert covered_words(cut) == " ".join(pem[:4]).split(), covered_words(cut)
+    assert rs.qr_reasons(rs.clean_payload("\n".join(pem))) >= {"private key"}
+    for word in ("PUBLIC KEY", "CERTIFICATE"):
+        shown = [f"-----BEGIN {word}-----", "abcdefgh", f"-----END {word}-----"]
+        assert covered_words([line(row, y=10 + 20 * i) for i, row in enumerate(shown)]) == []
+    assert_clean("begin private key rotation in 30 days", "The file holds a PRIVATE KEY you must protect")
+
+
+def test_card_numbers():
+    # Numbers published by payment processors for testing.
+    assert_hidden("Card 4242 4242 4242 4242 exp 12/28", ["4242"] * 4)
+    assert_hidden("Card 4242 4242 4242 4242 123", ["4242"] * 4)  # not swallowed by the security code
+    assert_hidden("Paid with 5555555555554444 today", ["5555555555554444"])
+    assert_hidden("2223-0031-2200-3222")
+    assert_hidden("3782 822463 10005")
+    assert_hidden("6011111111111117")
+    assert_hidden("36227206271667")
+    assert_hidden("4242 4242 4242 4243")  # one digit misread: the grouping alone is enough
+    assert_hidden("4242 4242 4242 424Z", ["4242"] * 3)  # still caught as before, by the account ID rule
+    assert "payment card number" in rs.qr_reasons("4242424242424242")
+    assert_clean("Order 4500123412341234", "Order number 4111111111111112",  # no Luhn check digit
+                 "IMEI 356938035643809", "1732530000000000", "1732530000000000000", "Invoice 9011000990139424",
+                 "0.4242424242424242", "Build 4242424242")
 
 
 def test_label_same_line():
@@ -335,7 +473,7 @@ def test_end_to_end_with_real_ocr():
     for theme, font_file, size in variants:
         name = f"{'light' if theme is LIGHT else 'dark'} {font_file} {size}px"
         img, secrets, harmless = console_screen(theme, font_file, size)
-        boxes, seconds, lines = rs.scan(img)
+        boxes, seconds, lines, _ = rs.scan(img)
         shown = rs.ocr_text(lines, [rect for rect, _ in boxes])
         leaked = [secret for secret in FORBIDDEN if secret in rs._norm(shown)]
         assert not leaked, f"{name}: Text view shows {leaked}"  # it hides what the image hides
@@ -375,10 +513,46 @@ def test_slashed_zero_read_as_zero():
     value = "123\u00d8-456\u00d8-789\u00d8"
     draw.text((10, 10), "Billing " + value, fill="black", font=font)
     bbox = draw.textbbox((10 + draw.textlength("Billing ", font=font), 10), value, font=font)
-    boxes, _, lines = rs.scan(img)
+    boxes, _, lines, _ = rs.scan(img)
     text = rs.ocr_text(lines, [])
     assert "\u00d8" not in text and "1230" in text, ascii(text)
     assert any(r[0] <= bbox[0] and r[2] >= bbox[2] and "account ID" in reason for r, reason in boxes), boxes
+
+
+def test_tokens_with_real_ocr():
+    # The engine skips many long tokens altogether, so this is as much a test of add_skipped() as of the rules.
+    rng, missed, total, over = random.Random(12), [], 0, []
+    for theme, font_file, size in ((LIGHT, "segoeui.ttf", 15), (DARK, "consola.ttf", 15), (LIGHT, "CascadiaMono.ttf", 14),
+                                   (DARK, "arial.ttf", 14)):
+        font = ImageFont.truetype(rf"C:\Windows\Fonts\{font_file}", size)
+        tokens = {**fake_tokens(rng), "card": "4242 4242 4242 4242", "bare card": "5555555555554444"}
+        rows = [("Settings for the lab", "")] + [("Value ", token) for token in tokens.values()]
+        rows += [("", row) for row in fake_pem(rng)] + [("Region us-east-1 updated 2026-11-25", "")]
+        img = Image.new("RGB", (1300, 24 * len(rows) + 30), theme[0])
+        draw = ImageDraw.Draw(img)
+        boxes_of = []
+        for i, (label, secret) in enumerate(rows):
+            draw.text((20, 14 + 24 * i), label + secret, fill=theme[1], font=font)
+            x = 20 + draw.textlength(label, font=font)
+            boxes_of.append((label, secret, draw.textbbox((x, 14 + 24 * i), secret, font=font),
+                             draw.textbbox((20, 14 + 24 * i), label.strip(), font=font)))
+        boxes, seconds, _, warnings = rs.scan(img)
+        assert not warnings, warnings
+        mask = Image.new("L", img.size, 0)
+        for rect, _ in boxes:
+            ImageDraw.Draw(mask).rectangle(rect, fill=255)
+        for label, secret, value_box, label_box in boxes_of:
+            if secret:
+                total += 1
+                share = mask.crop(tuple(map(int, value_box))).resize((1, 1), Image.BOX).getpixel((0, 0)) / 255
+                if share < 0.75:
+                    missed.append((font_file, secret[:12], round(share, 2)))
+            elif mask.crop(tuple(map(int, label_box))).getbbox():
+                over.append((font_file, label))
+        print(f"    {font_file} {size}px: {len(boxes)} boxes, scanned in {seconds:.2f} s")
+    print(f"    {len(missed)} of {total} not covered: {missed}")
+    assert not over, over
+    assert len(missed) <= 4, missed
 
 
 def text_image(text, size, crop=None, font_file="segoeui.ttf"):
@@ -397,7 +571,7 @@ def test_tight_single_line_crops():
     for text in ("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "1234-5678-9012", "AKIAIOSFODNN7EXAMPLE"):
         for size, crop in ((12, 0), (14, 2), (16, 5)):
             img = text_image(text, size, crop)
-            boxes, _, lines = rs.scan(img)
+            boxes, _, lines, _ = rs.scan(img)
             covered = [(r[0] <= crop and r[1] <= crop and r[2] >= img.width - 1 - crop
                         and r[3] >= img.height - 1 - crop) for r, _ in boxes]
             assert any(covered), (text, size, crop, img.size, boxes, lines)
@@ -426,7 +600,7 @@ def test_value_the_engine_stops_reading_is_covered():
         draw.text((20, y), "deploy-bot", fill="black", font=font)
         draw.text((300, y), value, fill="black", font=font)
         rects.append(draw.textbbox((300, y), value, font=font))
-    boxes, _, _ = rs.scan(img)
+    boxes, _, _, _ = rs.scan(img)
     mask = Image.new("L", img.size, 0)
     for rect, _ in boxes:
         ImageDraw.Draw(mask).rectangle(rect, fill=255)
@@ -460,7 +634,7 @@ def readable_codes(img):
 def test_qr_link_in_text():
     for theme, scale in ((LIGHT, 4), (DARK, 4), (LIGHT, 2), (DARK, 2)):
         img = qr_screen([(LINK, 20, 50, scale)], theme)
-        boxes, _, lines = rs.scan(img)
+        boxes, _, lines, _ = rs.scan(img)
         assert boxes == [], boxes
         # Exactly the caption and the link: nothing OCR made up from the squares.
         assert rs.ocr_text(lines, []).splitlines() == ["Scan the code to continue", LINK], lines
@@ -471,7 +645,7 @@ def test_qr_with_mfa_seed_is_redacted():
     for theme in (LIGHT, DARK):
         img = qr_screen([(MFA_SEED, 20, 50, 4)], theme)
         assert readable_codes(img) == [MFA_SEED]  # control: it can be read before redaction
-        boxes, _, lines = rs.scan(img)
+        boxes, _, lines, _ = rs.scan(img)
         rects = [rect for rect, _ in boxes]
         assert len(boxes) == 1 and "MFA seed in QR code" in boxes[0][1], boxes
         exported = rs.render(img, rects)
@@ -486,7 +660,7 @@ def test_qr_with_mfa_seed_is_redacted():
 
 def test_several_qr_codes_and_none():
     img = qr_screen([(LINK, 20, 50, 3), (MFA_SEED, 250, 50, 3), ("https://example.org/b", 520, 50, 4)])
-    boxes, _, lines = rs.scan(img)
+    boxes, _, lines, _ = rs.scan(img)
     shown = rs.ocr_text(lines, [rect for rect, _ in boxes]).splitlines()
     assert len(boxes) == 1 and sorted(shown[-3:]) == ["[redacted]", LINK, "https://example.org/b"], shown
     assert sorted(readable_codes(rs.render(img, [rect for rect, _ in boxes]))) == [LINK, "https://example.org/b"]
@@ -527,6 +701,64 @@ def test_qr_payload_cannot_spoof_the_text():
     assert rs.clean_payload("a\r\nb\u2028c\td\0") == "a b c d"  # one line, so it cannot fake other lines
 
 
+def damaged_qr_screen(theme=LIGHT):
+    """A code with too much of its middle covered for error correction. Returns (image, code box)."""
+    img = qr_screen([(MFA_SEED, 20, 50, 4)], theme)
+    x, y, w, h = rs.read_qr_codes(img)[0][1]
+    ImageDraw.Draw(img).rectangle((x + w * 0.35, y + h * 0.35, x + w * 0.65, y + h * 0.65), fill=(200, 60, 60))
+    return img, (x, y, x + w, y + h)
+
+
+def test_unreadable_qr_is_covered():
+    for theme in (LIGHT, DARK):
+        img, code = damaged_qr_screen(theme)
+        assert readable_codes(img) == []
+        boxes, _, lines, warnings = rs.scan(img)
+        assert [reason for _, reason in boxes] == [rs.UNREADABLE_REASON], boxes  # one box, though it is reported often
+        rect = boxes[0][0]
+        assert rect[0] <= code[0] and rect[1] <= code[1] and rect[2] >= code[2] and rect[3] >= code[3], (rect, code)
+        assert warnings == [rs.QR_UNREADABLE], warnings
+        assert rs.ocr_text(lines, [rect]).splitlines() == ["Scan the code to continue", "[redacted]"]
+        assert rs.ocr_text(lines, []).splitlines()[-1] == rs.UNREADABLE
+    # Next to a readable code, only the damaged one is covered.
+    img, code = damaged_qr_screen()
+    img.paste(qr_screen([(LINK, 0, 0, 4)], size=(165, 165)), (400, 50))
+    boxes, _, lines, warnings = rs.scan(img)
+    assert len(boxes) == 1 and boxes[0][0][2] < 400 and warnings == [rs.QR_UNREADABLE], boxes
+    assert LINK in rs.ocr_text(lines, [rect for rect, _ in boxes])
+
+
+def test_no_unreadable_qr_on_ordinary_screens():
+    rng = random.Random(8)
+    screens = [console_screen(theme, font, size)[0] for theme in (LIGHT, DARK)
+               for font in ("segoeui.ttf", "arial.ttf", "verdana.ttf") for size in (12, 14, 16)]
+    for _ in range(20):  # nested squares and checkered icons, which look most like a code's corners
+        img = Image.new("RGB", (900, 600), "white")
+        draw = ImageDraw.Draw(img)
+        for _ in range(60):
+            x, y, s = rng.randrange(850), rng.randrange(550), rng.choice((16, 24, 32, 48))
+            draw.rectangle((x, y, x + s, y + s), outline="black", width=max(1, s // 8))
+            draw.rectangle((x + s // 4, y + s // 4, x + 3 * s // 4, y + 3 * s // 4), fill="black")
+        screens.append(img)
+    found = [codes for codes in map(rs.read_qr_codes, screens) if codes]
+    assert not found, found
+
+
+def test_ocr_failure_still_reads_qr_codes():
+    img, original = damaged_qr_screen()[0], rs._ocr_engine
+
+    def broken():
+        raise RuntimeError("no Windows OCR language is installed")
+    rs._ocr_engine = broken
+    rs.log.disabled = True
+    try:
+        boxes, _, lines, warnings = rs.scan(img)
+    finally:
+        rs._ocr_engine = original
+        rs.log.disabled = False
+    assert len(boxes) == 1 and warnings == [rs.OCR_FAILED, rs.QR_UNREADABLE], (boxes, warnings)  # OCR first
+
+
 def test_qr_failure_is_logged_without_content():
     img = qr_screen([(LINK, 20, 50, 4)])
     records, original = [], zxingcpp.read_barcodes
@@ -538,12 +770,198 @@ def test_qr_failure_is_logged_without_content():
     rs.log.addHandler(handler)
     zxingcpp.read_barcodes = broken
     try:
-        _, _, lines = rs.scan(img)
+        _, _, lines, warnings = rs.scan(img)
     finally:
         zxingcpp.read_barcodes = original
         rs.log.removeHandler(handler)
     assert "Scan the code" in rs.ocr_text(lines, [])  # OCR still ran
     assert records == ["QR decoding failed: RuntimeError"], records
+    assert warnings == [rs.QR_FAILED], warnings
+
+
+# --------------------------------------------------------------------------- capture: keys, geometry, windows
+# No real key presses, no real screen: the hook's decision is called directly, and the overlay gets a synthetic
+# shot in a window placed off screen.
+
+def test_hook_tells_the_keys_apart():
+    events, held, original = queue.Queue(), set(), (rs._pressed, rs.user32)
+    listener = rs.KeyListener(events, take_os_keys=False)  # never started, so nothing is registered or hooked
+    rs._pressed = held.__contains__
+    rs.user32 = SimpleNamespace(keybd_event=lambda *_args: None)
+    try:
+        for keys, vk, expected in (((), rs.VK_SNAPSHOT, ("trigger",)), ((rs.VK_SHIFT,), rs.VK_SNAPSHOT, ("repeat",)),
+                                   ((rs.VK_LWIN,), rs.VK_SNAPSHOT, ("trigger",)),
+                                   ((rs.VK_LWIN, rs.VK_SHIFT), ord("S"), ("trigger",)),
+                                   ((rs.VK_SHIFT,), ord("S"), None), ((rs.VK_SHIFT,), ord("R"), None)):
+            held.clear()
+            held.update(keys)
+            swallowed = listener._swallow(vk, True)
+            assert swallowed == (expected is not None), (keys, vk)
+            listener._swallow(vk, True)  # auto-repeat adds no second event
+            got = [events.get_nowait() for _ in range(events.qsize())]
+            assert got == ([expected] if expected else []), (keys, vk, got)
+            assert listener._swallow(vk, False) == swallowed  # its key-up is swallowed too
+    finally:
+        rs._pressed, rs.user32 = original
+
+
+def test_capture_geometry():
+    assert rs.shift_box((-1900, 10, -1000, 500), 1920, 0) == (20, 10, 920, 500)  # a monitor left of the primary
+    assert rs.clamp_box((-8, -8, 400, 300), (300, 200)) == (0, 0, 300, 200)
+    assert rs.clamp_box((290, 10, 400, 100), (300, 200)) == (290, 10, 300, 100)
+    assert rs.clamp_box((300, 10, 400, 100), (300, 200)) is None and rs.clamp_box((1, 1, 200, 4), (300, 200)) is None
+    windows = [(50, 50, 100, 100), (0, 0, 200, 200)]  # topmost first
+    assert rs.box_at(windows, 60, 60) == windows[0] and rs.box_at(windows, 100, 60) == windows[1]
+    assert rs.box_at(windows, 250, 60) is None and rs.box_at([], 1, 1) is None
+
+
+def test_list_windows():
+    boxes = rs.list_windows()  # bounds only; no titles and no pixels
+    assert all(len(b) == 4 and b[2] >= b[0] and b[3] >= b[1] for b in boxes), boxes
+    primary = rs.monitor_rect((0, 0, 1, 1))
+    assert primary[:2] == (0, 0) and primary[2] > 0, primary
+    far = (10 ** 6, 10 ** 6, 10 ** 6 + 10, 10 ** 6 + 10)
+    assert rs.monitor_rect(far, rs.MONITOR_DEFAULTTONULL) is None and rs.monitor_rect(far)
+
+
+def test_overlay():
+    shot = Image.new("RGB", (400, 300), "white")
+    draw = ImageDraw.Draw(shot)
+    draw.rectangle((40, 40, 139, 119), fill="red")
+    draw.rectangle((100, 80, 299, 249), fill="blue")
+    windows, last = [(40, 40, 140, 120), (100, 80, 300, 250)], (10, 200, 60, 260)
+    root, original = tk.Tk(), (rs.monitor_rect, rs.bring_to_front)
+    root.withdraw()
+    origin = (-3000, -3000)  # off every screen
+    rs.monitor_rect = lambda box, *_: (-3000, -3000, -2800, -2700)  # the left half of the shot
+    rs.bring_to_front = lambda _win: None  # do not take the keyboard from whoever is running this
+    results = []
+
+    def overlay(last=None):
+        view = rs.CaptureOverlay(root, shot, origin, windows, last, lambda crop, box: results.append((crop, box)))
+        root.update()
+        return view
+
+    def check(box, colors=None):
+        assert len(results) == 1, results
+        crop, got = results.pop()
+        assert got == box and (crop is None if box is None else crop.tobytes() == shot.crop(box).tobytes()), got
+    try:
+        view = overlay()
+        view.canvas.event_generate("<Motion>", x=120, y=100)
+        assert view.canvas.coords(view.rect) == [40, 40, 140, 120]  # both windows are here; the upper one wins
+        view.canvas.event_generate("<Motion>", x=250, y=200)
+        assert view.canvas.coords(view.rect) == [100, 80, 300, 250]
+        view.canvas.event_generate("<Motion>", x=390, y=10)
+        assert view.canvas.itemcget(view.rect, "state") == "hidden"
+        view.canvas.event_generate("<ButtonPress-1>", x=250, y=200)
+        view.canvas.event_generate("<B1-Motion>", x=252, y=201)  # a shaky click is a click
+        view.canvas.event_generate("<ButtonRelease-1>", x=252, y=201)
+        check((100, 80, 300, 250))
+        assert view.shot is None and view.photo is None  # the full grab is let go
+        for release, expected in (((300, 200), (20, 30, 300, 200)), ((900, 200), (20, 30, 400, 200)), ((300, 31), None)):
+            view = overlay()
+            view.canvas.event_generate("<ButtonPress-1>", x=20, y=30)
+            view.canvas.event_generate("<B1-Motion>", x=release[0], y=release[1])
+            view.canvas.event_generate("<ButtonRelease-1>", x=release[0], y=release[1])
+            check(expected)
+        view = overlay()
+        view.canvas.event_generate("<ButtonPress-1>", x=390, y=10)
+        view.canvas.event_generate("<ButtonRelease-1>", x=390, y=10)
+        check(None)  # no window there
+        for key, box in (("f", (0, 0, 200, 300)), ("F", (0, 0, 200, 300)), ("r", last), ("R", last), ("Escape", None)):
+            view = overlay(last)
+            view.key(SimpleNamespace(keysym=key, x=5, y=5))
+            check(box)
+        view = overlay(last)
+        view.canvas.event_generate("<ButtonPress-3>", x=5, y=5)
+        check(None)
+        view = overlay()
+        assert view.win.bind("<KeyPress>")
+        view.key(SimpleNamespace(keysym="r", x=5, y=5))  # nothing captured yet, so there is nothing to repeat
+        assert results == [] and view.win.winfo_exists()
+        view.finish(None)
+        results.clear()
+    finally:
+        rs.monitor_rect, rs.bring_to_front = original
+        root.update()  # let Tk finish its own idle work, or it complains on the console
+        root.destroy()
+
+
+def test_repeat_last_region():
+    root = tk.Tk()
+    root.withdraw()
+    opened, reviewed = [], []
+    names = ("ImageGrab", "CaptureOverlay", "monitor_rect", "list_windows", "user32", "load_settings")
+    original = {name: getattr(rs, name) for name in names}
+    shot = Image.new("RGB", (400, 300), "white")
+    screen = {"origin": (-400, 0), "on": True}
+    rs.ImageGrab = SimpleNamespace(grab=lambda all_screens: shot)
+    rs.CaptureOverlay = lambda *args: opened.append(args)
+    rs.monitor_rect = lambda box, *_: box if screen["on"] else None
+    rs.list_windows = lambda: [(-400, 0, -200, 100), (5000, 0, 5100, 100)]
+    rs.user32 = SimpleNamespace(GetSystemMetrics=lambda i: screen["origin"][i - rs.SM_XVIRTUALSCREEN])
+    rs.load_settings = dict
+    try:
+        app = rs.App(root, queue.Queue(), SimpleNamespace(rehook=lambda: None))
+        app.root = SimpleNamespace(after=lambda *_args: None)  # poll() is called by hand below
+        select = app.region_selected
+
+        def region_selected(crop, box):  # stop before the review window opens
+            if crop:
+                reviewed.append((crop.size, box))
+                app.last = rs.shift_box(box, *app.origin)
+            app.done()
+        app.region_selected = region_selected
+
+        def event(kind):
+            app.events.put((kind,))
+            app.poll()
+        event("repeat")  # nothing yet: the ordinary overlay opens
+        assert len(opened) == 1 and not reviewed and app.busy
+        event("repeat")
+        assert len(opened) == 1  # ignored while a capture is open
+        assert opened[0][3:5] == ([(0, 0, 200, 100)], None), opened[0]  # windows in shot pixels, off-screen one gone
+        app.region_selected(shot.crop((50, 60, 150, 160)), (50, 60, 150, 160))
+        assert app.last == (-350, 60, -250, 160)
+        event("repeat")
+        assert len(opened) == 1 and reviewed[-1] == ((100, 100), (50, 60, 150, 160)), reviewed
+        screen["origin"] = (-300, 0)  # part of the region is no longer on screen
+        event("repeat")
+        assert reviewed[-1] == ((50, 100), (0, 60, 50, 160)), reviewed
+        screen["on"] = False  # its monitor is gone
+        event("repeat")
+        assert len(opened) == 2 and opened[1][4] is None and len(reviewed) == 3
+        select(None, None)
+        assert not app.busy
+    finally:
+        for name, value in original.items():
+            setattr(rs, name, value)
+        root.update()  # let Tk finish its own idle work, or it complains on the console
+        root.destroy()
+
+
+def test_review_banner():
+    root, original = tk.Tk(), rs.bring_to_front
+    root.withdraw()
+    rs.bring_to_front = lambda _win: None
+    try:
+        for warnings in ([], [rs.QR_UNREADABLE], [rs.OCR_FAILED, rs.QR_FAILED]):
+            review = rs.ReviewWindow(root, Image.new("RGB", (300, 200), "white"), {}, lambda: None)
+            review.win.withdraw()
+            review.scan_done([((10, 10, 60, 60), rs.UNREADABLE_REASON)], 0.1, [], warnings)
+            assert review.banner.winfo_manager() == ("pack" if warnings else "")
+            assert review.banner.cget("text") == "\n".join(warnings)
+            assert review.boxes[0].on and review.ready
+            review._boxes_at = lambda *_: review.boxes  # click it: it turns off like any other box
+            review.press(SimpleNamespace(x=20, y=20))
+            review.release(SimpleNamespace(x=20, y=20))
+            assert not review.boxes[0].on
+            review.close()
+    finally:
+        rs.bring_to_front = original
+        root.update()  # let Tk finish its own idle work, or it complains on the console
+        root.destroy()
 
 
 def png_chunks(path):

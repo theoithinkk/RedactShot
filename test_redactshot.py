@@ -129,6 +129,15 @@ def test_secrets_and_tokens():
     assert_hidden("79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be")  # canonical user ID
     assert_hidden("IQoJb3JpZ2luX2VjEJr//////////wEaCXVzLWVhc3QtMSJGMEQCIBx")  # session token start
     assert_hidden("Secret: JBSWY3DPEHPK3PXP", ["JBSWY3DPEHPK3PXP"])  # virtual MFA seed
+    for form in ("AWS_SECRET_ACCESS_KEY=%s", 'AWS_SECRET_ACCESS_KEY="%s"', "$env:AWS_SECRET_ACCESS_KEY='%s'",
+                 "aws_secret_access_key=%s", "--from-literal=secret_key=%s", '"SecretAccessKey":"%s",'):
+        assert_hidden(form % secret_key)  # no space before the value, so it is one word
+    rng = random.Random(1)
+    for _ in range(500):
+        assert_hidden("AWS_SECRET_ACCESS_KEY=" + "".join(rng.choices(BASE64, k=40)))
+    assert_clean("AWS_DEFAULT_REGION=ap-southeast-1", "AWS_PROFILE=administrator",
+                 "--instance-ids=i-0abcd1234efgh5678", "LOG_DIR=/var/lib/docker2/overlay2", '"Status":"Active",',
+                 "https://example.com/?page=AmazonEC2FullAccess")
     assert_hidden("1f:51:ae:28:bf:89:e9:d8:1f:25:5d:37:2d:7d:b8:ca")  # key fingerprint
     assert_hidden("1f:51:ae:28 :bf:89:e9:d8:1f:25")  # with an OCR-inserted space
     assert_clean("AmazonEC2FullAccess", "AmazonS3ReadOnlyAccess", "CloudWatchLogsFullAccess",
@@ -276,6 +285,10 @@ def test_label_same_line():
     assert_hidden("Account name: theo lab", ["theo", "lab"])
     assert_hidden("Session token value-without-pattern", ["value-without-pattern"])
     assert_hidden("Public IPv4 5423928.85", ["5423928.85"])  # OCR dropped the dots
+    # The value starts in the label's last word, as OCR reads AWS_SECRET_ACCESS_KEY=... in a terminal font.
+    assert_hidden("AWS SECRET ACCESS KEY=X7 9Syl PNm4", ["KEY=X7", "9Syl", "PNm4"])
+    assert_hidden("AWS SECRET ACCESS KEY=w\ufffda1rXUtnFEM1/plain", ["KEY=w\ufffda1rXUtnFEM1/plain"])
+    assert_hidden("Account ID: value", ["value"])  # nothing after the colon in that word
     # A column break (wide gap) is not "right of the label".
     header = line("Access key ID") + [("Created", (600, 10, 56, 14))]
     assert covered_words([header]) == [], covered_words([header])

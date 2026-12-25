@@ -81,6 +81,8 @@ _PHONE_RE = re.compile(
     r")(?!\w)")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9/+=]{16,}")
 _EDGE_PUNCT_RE = re.compile(r"^[^A-Za-z0-9/+=]+|[^A-Za-z0-9/+=]+$")
+# Where a value starts inside a word: KEY=value, or "key":"value" in JSON without spaces.
+_ASSIGN_RE = re.compile(r"=|[\"'\u201c\u201d]:")
 _CAP_WORD_RE = re.compile(r"[A-Z][a-z]{2,}")
 _ACRONYM_RE = re.compile(r"[A-Z0-9]{0,4}")
 
@@ -257,11 +259,12 @@ def _pattern_hits(words):
     for start, end in _card_spans(variants["digits"]):
         yield (*_words_in(spans, start, end), "payment card number")
     for i, (text, _) in enumerate(words):
-        # The whole word must be key-like. Hyphenated resource IDs (i-0abc..., vol-...) are not
-        # secrets and are everywhere in console screenshots, so they stay readable.
-        token = _EDGE_PUNCT_RE.sub("", text)
-        if (_TOKEN_RE.fullmatch(token) and _looks_like_secret(token)
-                or "://" not in text and any(map(_scrambled, token.split("=")))):
+        # The whole word, or the value in KEY=value, must be key-like. Hyphenated resource IDs
+        # (i-0abc..., vol-...) are not secrets and are everywhere in console screenshots, so they stay readable.
+        parts = [text] if "://" in text else [text, *_ASSIGN_RE.split(text)]
+        tokens = [_EDGE_PUNCT_RE.sub("", part) for part in parts]
+        if (any(_TOKEN_RE.fullmatch(token) and _looks_like_secret(token) for token in tokens)
+                or any(map(_scrambled, tokens[1:]))):
             yield i, i, "secret key or token"
 
 
@@ -337,6 +340,12 @@ def _label_hits(lines):
                 height = max(r[3] for r in rects)
                 left, right = min(r[0] for r in rects), max(r[0] + r[2] for r in rects)
                 if not _is_field_label(words, first, last, height):
+                    continue
+
+                if re.match(r"\W*[=:]\W*\w", text[match.end():spans[last][1]]):
+                    # KEY=value: the value starts inside the label's own last word. Seen with terminal text,
+                    # where OCR reads the underscores of AWS_SECRET_ACCESS_KEY=... as spaces.
+                    yield li, last, _run_end(words, last, height), reason
                     continue
 
                 if last + 1 < len(words) and _gap(words[last], words[last + 1]) <= 3 * height:

@@ -1,0 +1,8 @@
+# Link the C++ runtime into the program, so it runs on a PC without the Visual C++ redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# CMake picks the shared runtime for the QR decoder whatever Rust uses. The C++ compiler adds the options in
+# _CL_ after its own, so this puts it on the same static runtime.
+[env]
+_CL_ = "/MT"

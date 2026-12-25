@@ -1,0 +1,34 @@
+[package]
+name = "redactshot"
+version = "1.0.0"
+edition = "2024"
+authors = ["Theodore Garcia"]
+description = "A Windows screenshot tool that covers credentials before the image leaves memory"
+repository = "https://github.com/theoithinkk/RedactShot"
+publish = false
+
+[dependencies]
+fancy-regex = "0.22"            # the rules need lookaround and backreferences, which the regex crate leaves out
+png = "0.18"
+serde_json = { version = "1", features = ["preserve_order"] }
+unicode-general-category = "1"
+zxing-cpp = { version = "0.5.6", features = ["bundled"] }
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Foundation", "Foundation_Collections", "Globalization", "Graphics_Imaging", "Media_Ocr", "Storage_Streams",
+    "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com",
+    "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole",
+    "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WinRT", "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell",
+    "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_Storage_Xps",
+]
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[profile.dev]
+opt-level = 2                   # the image code is far too slow unoptimised
